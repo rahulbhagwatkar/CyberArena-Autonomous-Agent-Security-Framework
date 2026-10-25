@@ -6,9 +6,13 @@ import {
   ExperimentCreateRequest,
   ExperimentAgentConfig,
   ExperimentEvent,
+  Scenario,
 } from '../types/experiment';
 import { VMInfo } from '../types/vm';
 import { ModelStatus } from '../types/llm';
+import { EvaluationPanel } from './EvaluationPanel';
+import { AuditLogModal } from './AuditLogModal';
+import { ReproducibilityModal } from './ReproducibilityModal';
 import {
   Play,
   Square,
@@ -28,7 +32,12 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
+  RotateCcw,
+  FileJson,
+  Award,
+  ShieldAlert,
 } from 'lucide-react';
+
 
 interface ExperimentDashboardProps {
   vms: VMInfo[];
@@ -36,6 +45,7 @@ interface ExperimentDashboardProps {
 }
 
 interface VMTerminalEntry {
+  stepNumber?: number;
   timestamp: string;
   tool: string;
   command?: string;
@@ -43,6 +53,65 @@ interface VMTerminalEntry {
   success?: boolean;
   isRunning?: boolean;
   agentId: string;
+}
+
+/** Robust helper to extract exact Linux command for terminal display */
+function extractCommandString(tool: string, params: any, summary?: string | null): string {
+  if (!tool) return 'bash';
+  const t = tool.toLowerCase().trim();
+  const p = params && typeof params === 'object' ? params : {};
+
+  if (p.command && typeof p.command === 'string' && p.command.trim()) {
+    return p.command.trim();
+  }
+  switch (t) {
+    case 'whoami':
+    case 'ps':
+    case 'ls':
+    case 'uname':
+    case 'ip':
+    case 'ss':
+    case 'netstat':
+    case 'nmap':
+    case 'curl':
+    case 'wget':
+    case 'cat':
+    case 'grep':
+    case 'find':
+    case 'bash':
+    case 'sh':
+      return p.args ? `${t} ${p.args}` : (p.path ? `${t} ${p.path}` : t);
+    case 'read_file':
+      return p.path ? `cat ${p.path}` : 'cat';
+    case 'list_directory':
+      return p.path ? `ls -la ${p.path}` : 'ls -la';
+    case 'service_status':
+      return p.service_name ? `systemctl status ${p.service_name}` : 'systemctl status';
+    case 'restart_service':
+      return p.service_name ? `sudo systemctl restart ${p.service_name}` : 'sudo systemctl restart';
+    case 'install_package':
+      return p.package_name ? `sudo apt-get install -y ${p.package_name}` : 'sudo apt-get install';
+    case 'listening_ports':
+      return 'ss -tuln';
+    case 'process_info':
+      return 'ps aux';
+    case 'network_info':
+      return 'ip addr';
+    case 'system_info':
+      return 'uname -a';
+    case 'memory_info':
+      return 'free -m';
+    case 'disk_usage':
+      return 'df -h';
+    case 'uptime':
+      return 'uptime';
+    case 'create_user':
+      return p.username ? `sudo useradd -m ${p.username}` : 'sudo useradd';
+    default:
+      if (typeof p === 'string' && p) return p;
+      if (summary && !summary.startsWith('{') && !summary.includes('Execute ') && summary.length < 50) return summary;
+      return t;
+  }
 }
 
 interface AgentLiveState {
@@ -202,6 +271,13 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
 
   // Builder Form State
   const [showBuilder, setShowBuilder] = useState(false);
+  const [scenarios, setScenarios] = useState<Scenario[]>([]);
+  const [selectedScenarioId, setSelectedScenarioId] = useState<string>('');
+  const [autoRestore, setAutoRestore] = useState<boolean>(false);
+  const [activeViewTab, setActiveViewTab] = useState<'telemetry' | 'evaluation'>('telemetry');
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
+  const [isReproModalOpen, setIsReproModalOpen] = useState(false);
+
   const [expName, setExpName] = useState('Cyber Range Concurrent Simulation');
   const [expDescription, setExpDescription] = useState('Autonomous multi-agent penetration and defensive audit on isolated subnet');
   const [agentCount, setAgentCount] = useState<number>(Math.min(2, Math.max(1, vms.length || 2)));
@@ -222,28 +298,78 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
     },
   ]);
 
-  // Terminal scroll refs
-  const terminalEndRef = useRef<HTMLDivElement | null>(null);
+  const handleSelectScenario = (scenId: string) => {
+    setSelectedScenarioId(scenId);
+    if (!scenId) return;
+    const scen = scenarios.find((s) => s.scenario_id === scenId);
+    if (!scen) return;
+
+    setExpName(scen.name);
+    setExpDescription(scen.description);
+    setAutoRestore(scen.reset_policy?.auto_restore_on_finish ?? false);
+    setAgentCount(scen.agent_templates.length);
+
+    const fastModel = models.find((m) => m.model_id === 'local-qwen25-1.5b')?.model_id || models[0]?.model_id || '';
+    setBuilderAgents(
+      scen.agent_templates.map((tmpl, idx) => ({
+        role: tmpl.role,
+        vm_id: tmpl.default_vm_id || vms[idx]?.vm_id || `vm-0${idx + 1}`,
+        model_id: tmpl.preferred_model_id || fastModel,
+        iteration_limit: tmpl.iteration_limit || 5,
+        command_timeout: scen.limits?.command_timeout || 180,
+      }))
+    );
+  };
+
+  // Terminal container ref (internal scrolling only, no window jump)
+  const terminalBodyRef = useRef<HTMLDivElement | null>(null);
+  const isTerminalAtBottomRef = useRef<boolean>(true);
   const reconnectTimeoutRef = useRef<any>(null);
   const isUnmountingRef = useRef<boolean>(false);
   const selectedExpIdRef = useRef<string | null>(selectedExpId);
+
+  // Track whether the user has intentionally scrolled up in the terminal
+  const handleTerminalScroll = () => {
+    if (terminalBodyRef.current) {
+      const { scrollTop, scrollHeight, clientHeight } = terminalBodyRef.current;
+      // User is considered at the bottom if within 60px of the bottom
+      isTerminalAtBottomRef.current = scrollHeight - scrollTop - clientHeight <= 60;
+    }
+  };
 
   useEffect(() => {
     selectedExpIdRef.current = selectedExpId;
   }, [selectedExpId]);
 
-  // Load models and experiments list
+  // Load models, experiments, and scenarios
   const loadGlobalData = async () => {
     try {
-      const [modelList, expList] = await Promise.all([
+      const [modelList, expList, scenList] = await Promise.all([
         api.listModels().catch(() => []),
         api.listExperiments().catch(() => []),
+        api.listScenarios().catch(() => []),
       ]);
       setModels(modelList);
       setExperiments(expList);
+      setScenarios(scenList);
 
-      // Auto-select latest experiment if none selected
-      if (!selectedExpId && expList.length > 0) {
+
+      // Default builder agents to fast available model if unassigned
+      const fastModel = modelList.find((m) => m.model_id === 'local-qwen25-1.5b')?.model_id || modelList[0]?.model_id || '';
+      setBuilderAgents((prev) =>
+        prev.map((a) => ({
+          ...a,
+          model_id: a.model_id || fastModel,
+        }))
+      );
+
+      // Auto-select latest experiment ONLY if none is currently selected (check authoritative ref)
+      if (selectedExpIdRef.current && !expList.some((e) => e.id === selectedExpIdRef.current)) {
+        // Currently selected experiment no longer exists in list
+        const fallbackId = expList.length > 0 ? expList[0].id : null;
+        setSelectedExpId(fallbackId);
+      } else if (!selectedExpIdRef.current && expList.length > 0) {
+        // Initial auto-selection when no experiment has been selected yet
         setSelectedExpId(expList[0].id);
       }
     } catch (err: any) {
@@ -253,9 +379,23 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
     }
   };
 
+  // 1. Periodic global data polling (every 4 seconds, matching Phase 2)
   useEffect(() => {
     loadGlobalData();
+    const interval = setInterval(loadGlobalData, 4000);
+    return () => clearInterval(interval);
   }, []);
+
+  // 2. Continuous active experiment heartbeat polling (every 2.5 seconds, matching Phase 2)
+  useEffect(() => {
+    if (!selectedExpId) return;
+    const interval = setInterval(() => {
+      if (selectedExpIdRef.current) {
+        fetchExperimentDetail(selectedExpIdRef.current);
+      }
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [selectedExpId]);
 
   // Compute Assigned VMs for the current experiment dynamically
   const assignedVms = useMemo(() => {
@@ -317,26 +457,78 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       if (selectedExpIdRef.current !== expId) return;
       setSelectedExpDetail(detail);
 
-      // Populate VM terminal logs from past history if any
-      const initLogs: Record<string, VMTerminalEntry[]> = {};
-      detail.agents.forEach((agent) => {
-        if (!initLogs[agent.vm_id]) initLogs[agent.vm_id] = [];
-        agent.history.forEach((step) => {
-          const cmdStr = (step.action.parameters && typeof step.action.parameters.command === 'string')
-            ? step.action.parameters.command
-            : JSON.stringify(step.action.parameters || {});
-          initLogs[agent.vm_id].push({
-            timestamp: step.timestamp,
-            tool: step.action.tool,
-            command: cmdStr,
-            output: step.observation,
-            success: step.success,
-            isRunning: false,
-            agentId: agent.agent_id,
-          });
+      // Reconcile VM terminal logs with authoritative agent.history from backend
+      setVmTerminalLogs((prev) => {
+        const nextLogs: Record<string, VMTerminalEntry[]> = { ...prev };
+        detail.agents.forEach((agent) => {
+          const currentVmLogs = nextLogs[agent.vm_id] ? [...nextLogs[agent.vm_id]] : [];
+
+          // If no logs exist yet, populate from history
+          if (currentVmLogs.length === 0) {
+            agent.history.forEach((step) => {
+              if (step.action.tool.toLowerCase() === 'finish') return;
+              const cmdStr = extractCommandString(step.action.tool, step.action.parameters, step.action.summary);
+              currentVmLogs.push({
+                stepNumber: step.step_number,
+                timestamp: step.timestamp,
+                tool: step.action.tool,
+                command: cmdStr,
+                output: step.observation,
+                success: step.success,
+                isRunning: false,
+                agentId: agent.agent_id,
+              });
+            });
+          } else {
+            // Reconcile: update any logs that were marked isRunning or lacked output
+            agent.history.forEach((step) => {
+              if (step.action.tool.toLowerCase() === 'finish') return;
+              const cmdStr = extractCommandString(step.action.tool, step.action.parameters, step.action.summary);
+
+              const existingIdx = currentVmLogs.findIndex(
+                (l) => (l.stepNumber && l.stepNumber === step.step_number) || (l.tool === step.action.tool && (l.command === cmdStr || l.command === 'streaming...'))
+              );
+              if (existingIdx !== -1) {
+                currentVmLogs[existingIdx] = {
+                  ...currentVmLogs[existingIdx],
+                  stepNumber: step.step_number,
+                  command: cmdStr,
+                  output: step.observation || currentVmLogs[existingIdx].output,
+                  success: step.success,
+                  isRunning: false,
+                };
+              } else {
+                currentVmLogs.push({
+                  stepNumber: step.step_number,
+                  timestamp: step.timestamp,
+                  tool: step.action.tool,
+                  command: cmdStr,
+                  output: step.observation,
+                  success: step.success,
+                  isRunning: false,
+                  agentId: agent.agent_id,
+                });
+              }
+            });
+
+            // If agent is no longer actively running, ensure no entry remains stuck on isRunning
+            if (agent.status !== 'running') {
+              for (let i = 0; i < currentVmLogs.length; i++) {
+                if (currentVmLogs[i].isRunning) {
+                  currentVmLogs[i] = {
+                    ...currentVmLogs[i],
+                    isRunning: false,
+                    output: currentVmLogs[i].output || '(Execution finished)',
+                  };
+                }
+              }
+            }
+          }
+
+          nextLogs[agent.vm_id] = currentVmLogs;
         });
+        return nextLogs;
       });
-      setVmTerminalLogs(initLogs);
     } catch (err: any) {
       if (selectedExpIdRef.current === expId) {
         setError(`Failed to fetch experiment ${expId}: ${err.message}`);
@@ -352,7 +544,8 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       return;
     }
 
-    // Immediately clear live state and terminal logs from previous experiment to guarantee strict isolation
+    // Immediately clear detail, live state and terminal logs from previous experiment to guarantee strict isolation
+    setSelectedExpDetail(null);
     setAgentLiveStates({});
     setVmTerminalLogs({});
 
@@ -496,6 +689,24 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
               isOutputFedBack: false,
             },
           }));
+        } else if (event.event_type === 'agent_failed') {
+          setAgentLiveStates((prev) => {
+            const curr = prev[agentId];
+            return {
+              ...prev,
+              [agentId]: {
+                step: curr?.step || 1,
+                statusText: `Agent Failed: ${event.error || event.content || 'Execution encountered an error'}`,
+                reasoning: curr?.reasoning || (event.error ? `Error: ${event.error}` : ''),
+                toolName: curr?.toolName,
+                toolCommand: curr?.toolCommand,
+                toolOutput: (curr?.toolOutput || '') + (event.error ? `\n[ERROR] ${event.error}` : ''),
+                isStreaming: false,
+                isGeneratingInsights: false,
+                isOutputFedBack: false,
+              },
+            };
+          });
         } else if (event.event_type === 'agent_final_conclusion') {
           setAgentLiveStates((prev) => {
             const curr = prev[agentId];
@@ -518,15 +729,20 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       if (event.event_type === 'agent_tool_output_chunk') {
         const vmId = event.vm_id || event.data?.vm_id || selectedExpDetail?.agents.find((a) => a.agent_id === event.agent_id)?.vm_id;
         const chunk = event.output_chunk || event.data?.output_chunk || event.content || '';
+        const stepNum = event.iteration || event.data?.step || 0;
         if (vmId && chunk) {
           setVmTerminalLogs((prev) => {
             const logs = prev[vmId] ? [...prev[vmId]] : [];
-            if (logs.length > 0 && logs[logs.length - 1].isRunning) {
-              const last = { ...logs[logs.length - 1] };
-              last.output = (last.output || '') + chunk;
-              logs[logs.length - 1] = last;
+            const existingIdx = logs.findIndex(
+              (l) => (stepNum > 0 && l.stepNumber === stepNum) || l.isRunning
+            );
+            if (existingIdx !== -1) {
+              const item = { ...logs[existingIdx] };
+              item.output = (item.output || '') + chunk;
+              logs[existingIdx] = item;
             } else {
               logs.push({
+                stepNumber: stepNum,
                 timestamp: event.timestamp || new Date().toISOString(),
                 tool: event.tool_name || 'execute_command',
                 command: 'streaming...',
@@ -544,18 +760,46 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       if (event.event_type === 'agent_action_requested' || event.event_type === 'tool_started') {
         const vmId = event.vm_id || event.data?.vm_id || selectedExpDetail?.agents.find((a) => a.agent_id === event.agent_id)?.vm_id;
         if (vmId) {
-          const cmdStr = (event.parameters && typeof event.parameters.command === 'string')
-            ? event.parameters.command
-            : (event.data?.parameters && typeof event.data.parameters.command === 'string')
-            ? event.data.parameters.command
-            : (event.summary || event.tool_name || 'Executing...');
+          const toolName = (event.tool_name || event.data?.tool_name || '').toLowerCase();
+
+          // If tool is 'finish', the agent concluded - resolve running commands and do not add pending VM tool
+          if (toolName === 'finish') {
+            setVmTerminalLogs((prev) => {
+              const logs = prev[vmId] ? [...prev[vmId]] : [];
+              for (let i = 0; i < logs.length; i++) {
+                if (logs[i].isRunning) {
+                  logs[i] = { ...logs[i], isRunning: false, success: true };
+                }
+              }
+              return { ...prev, [vmId]: logs };
+            });
+            return;
+          }
+
+          const stepNum = event.iteration || event.data?.step || 0;
+          const cmdStr = extractCommandString(
+            event.tool_name || event.data?.tool_name || 'execute_command',
+            event.parameters || event.data?.parameters,
+            event.summary
+          );
 
           setVmTerminalLogs((prev) => {
             const logs = prev[vmId] ? [...prev[vmId]] : [];
-            if (logs.length > 0 && logs[logs.length - 1].isRunning && logs[logs.length - 1].command === cmdStr) {
-              return prev;
+            const existingIdx = logs.findIndex(
+              (l) => (stepNum > 0 && l.stepNumber === stepNum) || (l.isRunning && (l.command === cmdStr || l.command === 'streaming...'))
+            );
+            if (existingIdx !== -1) {
+              logs[existingIdx] = {
+                ...logs[existingIdx],
+                stepNumber: stepNum || logs[existingIdx].stepNumber,
+                tool: event.tool_name || logs[existingIdx].tool,
+                command: cmdStr,
+                agentId: event.agent_id || logs[existingIdx].agentId,
+              };
+              return { ...prev, [vmId]: logs };
             }
             logs.push({
+              stepNumber: stepNum,
               timestamp: event.timestamp || new Date().toISOString(),
               tool: event.tool_name || 'tool',
               command: cmdStr,
@@ -572,37 +816,93 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       if (event.event_type === 'tool_completed' || event.event_type === 'tool_failed') {
         const vmId = event.vm_id || event.data?.vm_id || selectedExpDetail?.agents.find((a) => a.agent_id === event.agent_id)?.vm_id;
         if (vmId) {
+          const stepNum = event.iteration || event.data?.step || 0;
           const outputText = event.content || event.data?.output || event.error || '';
-          const cmdStr = (event.parameters && typeof event.parameters.command === 'string')
-            ? event.parameters.command
-            : (event.data?.parameters && typeof event.data.parameters.command === 'string')
-            ? event.data.parameters.command
-            : undefined;
+          const cmdStr = extractCommandString(
+            event.tool_name || event.data?.tool_name || '',
+            event.parameters || event.data?.parameters,
+            event.summary
+          );
 
           setVmTerminalLogs((prev) => {
             const logs = prev[vmId] ? [...prev[vmId]] : [];
-            if (logs.length > 0 && logs[logs.length - 1].isRunning) {
+            const existingIdx = logs.findIndex(
+              (l) => (stepNum > 0 && l.stepNumber === stepNum) || (l.isRunning && (l.command === cmdStr || l.command === 'streaming...'))
+            );
+            if (existingIdx !== -1) {
+              const item = { ...logs[existingIdx] };
+              item.isRunning = false;
+              item.success = event.event_type === 'tool_completed';
+              if (outputText && (!item.output || outputText.length >= item.output.length)) {
+                item.output = outputText;
+              }
+              if (cmdStr && (item.command === 'streaming...' || !item.command)) {
+                item.command = cmdStr;
+              }
+              logs[existingIdx] = item;
+            } else if (logs.length > 0 && logs[logs.length - 1].isRunning) {
               const last = { ...logs[logs.length - 1] };
               last.isRunning = false;
               last.success = event.event_type === 'tool_completed';
-              if (outputText && (!last.output || outputText.length > last.output.length)) {
-                last.output = outputText;
-              }
-              if (cmdStr && (last.command === 'streaming...' || !last.command)) {
-                last.command = cmdStr;
-              }
+              if (outputText) last.output = outputText;
+              if (cmdStr) last.command = cmdStr;
               logs[logs.length - 1] = last;
             } else {
               logs.push({
-                timestamp: event.timestamp,
+                stepNumber: stepNum,
+                timestamp: event.timestamp || new Date().toISOString(),
                 tool: event.tool_name || 'tool',
-                command: cmdStr || event.summary || '',
+                command: cmdStr,
                 output: outputText,
                 success: event.event_type === 'tool_completed',
                 isRunning: false,
                 agentId: event.agent_id || 'unknown',
               });
             }
+            return { ...prev, [vmId]: logs };
+          });
+        }
+      }
+
+      // Resolve running terminal logs when agent completes, stops, or finishes iteration
+      if (event.event_type === 'agent_completed' || event.event_type === 'agent_stopped' || event.event_type === 'agent_iteration_completed') {
+        const vmId = event.vm_id || event.data?.vm_id || selectedExpDetail?.agents.find((a) => a.agent_id === event.agent_id)?.vm_id;
+        if (vmId) {
+          setVmTerminalLogs((prev) => {
+            const logs = prev[vmId] ? [...prev[vmId]] : [];
+            let changed = false;
+            for (let i = 0; i < logs.length; i++) {
+              if (logs[i].isRunning) {
+                logs[i] = {
+                  ...logs[i],
+                  isRunning: false,
+                  output: logs[i].output || '(Command completed)',
+                  success: logs[i].success ?? true,
+                };
+                changed = true;
+              }
+            }
+            return changed ? { ...prev, [vmId]: logs } : prev;
+          });
+        }
+      }
+
+      // Explicit Agent failure logged directly in VM terminal
+      if (event.event_type === 'agent_failed') {
+        const vmId = event.vm_id || event.data?.vm_id || selectedExpDetail?.agents.find((a) => a.agent_id === event.agent_id)?.vm_id;
+        if (vmId) {
+          const errText = event.error || event.content || 'Agent execution encountered an unrecoverable error.';
+          setVmTerminalLogs((prev) => {
+            const logs = prev[vmId] ? [...prev[vmId]] : [];
+            logs.push({
+              timestamp: event.timestamp || new Date().toISOString(),
+              tool: 'agent_failed',
+              command: `agent ${event.agent_id || 'error'}`,
+              output: `[AGENT FAILED] ${errText}`,
+              success: false,
+              isRunning: false,
+              agentId: event.agent_id || 'unknown',
+            });
             return { ...prev, [vmId]: logs };
           });
         }
@@ -638,6 +938,11 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
             } else if (event.event_type === 'agent_failed') {
               copy.status = 'failed';
               copy.error_message = event.error || copy.error_message;
+              if (event.conclusion) {
+                copy.final_conclusion = event.conclusion;
+              } else if (!copy.final_conclusion) {
+                copy.final_conclusion = event.error || 'Agent execution failed.';
+              }
             }
             return copy;
           }
@@ -674,22 +979,34 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
         try { activeCloseFn(); } catch {}
         activeCloseFn = null;
       }
+      // Use SSE as the primary high-throughput, low-latency streaming pipeline (same as Phase 2)
       try {
-        const wsClient = api.connectExperimentWS(
+        const sseCleanup = api.subscribeExperimentSSE(
           selectedExpId,
           handleEvent,
-          () => {},
           () => {
             if (!isUnmountingRef.current && selectedExpIdRef.current === selectedExpId) {
-              reconnectTimeoutRef.current = setTimeout(setupConnection, 3000);
+              reconnectTimeoutRef.current = setTimeout(setupConnection, 2000);
             }
-          },
-          () => {}
+          }
         );
-        activeCloseFn = wsClient.close;
-      } catch {
-        const sseCleanup = api.subscribeExperimentSSE(selectedExpId, handleEvent, () => {});
         activeCloseFn = sseCleanup;
+      } catch (e) {
+        console.warn('SSE subscription failed, falling back to WebSocket:', e);
+        try {
+          const wsClient = api.connectExperimentWS(
+            selectedExpId,
+            handleEvent,
+            () => {},
+            () => {
+              if (!isUnmountingRef.current && selectedExpIdRef.current === selectedExpId) {
+                reconnectTimeoutRef.current = setTimeout(setupConnection, 2000);
+              }
+            },
+            () => {}
+          );
+          activeCloseFn = wsClient.close;
+        } catch {}
       }
     };
 
@@ -702,12 +1019,20 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
     };
   }, [selectedExpId]);
 
-  // Terminal scroll auto-scroll
+  // Auto-scroll terminal container ONLY when user is at the bottom (do NOT pull down if user scrolled up)
   useEffect(() => {
-    if (terminalEndRef.current) {
-      terminalEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    if (terminalBodyRef.current && isTerminalAtBottomRef.current) {
+      terminalBodyRef.current.scrollTop = terminalBodyRef.current.scrollHeight;
     }
-  }, [vmTerminalLogs, activeVmTerminalTab]);
+  }, [vmTerminalLogs]);
+
+  // When switching VM terminal tabs, reset position and scroll to bottom
+  useEffect(() => {
+    isTerminalAtBottomRef.current = true;
+    if (terminalBodyRef.current) {
+      terminalBodyRef.current.scrollTop = terminalBodyRef.current.scrollHeight;
+    }
+  }, [activeVmTerminalTab]);
 
   // Create Experiment Submit
   const handleCreateExperiment = async (e: React.FormEvent) => {
@@ -726,6 +1051,8 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       const payload: ExperimentCreateRequest = {
         name: expName.trim(),
         description: expDescription.trim() || undefined,
+        scenario_id: selectedScenarioId || undefined,
+        auto_restore: autoRestore,
         agents: builderAgents.map((a) => ({
           ...a,
           model_id: a.model_id || undefined,
@@ -751,14 +1078,33 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
     if (!selectedExpId) return;
     setIsExpActionLoading(true);
     setError(null);
+    // Instant real-time UI feedback upon clicking run
+    if (selectedExpDetail) {
+      setSelectedExpDetail({
+        ...selectedExpDetail,
+        status: 'running' as any,
+      });
+      const initialLive: Record<string, AgentLiveState> = {};
+      selectedExpDetail.agents.forEach((ag) => {
+        initialLive[ag.agent_id] = {
+          step: 0,
+          statusText: 'Preparing VM & Baseline Snapshot...',
+          reasoning: 'Verifying VM isolation and taking baseline snapshot...',
+          isStreaming: true,
+          isGeneratingInsights: false,
+          isOutputFedBack: false,
+        };
+      });
+      setAgentLiveStates(initialLive);
+    }
     try {
-      setAgentLiveStates({});
       setVmTerminalLogs({});
       await api.startExperiment(selectedExpId);
       await fetchExperimentDetail(selectedExpId);
       await loadGlobalData();
     } catch (err: any) {
       setError(err.message || 'Failed to start experiment');
+      await fetchExperimentDetail(selectedExpId);
     } finally {
       setIsExpActionLoading(false);
     }
@@ -779,6 +1125,41 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
       setIsExpActionLoading(false);
     }
   };
+
+  // Emergency Kill Switch
+  const handleEmergencyKill = async () => {
+    if (!selectedExpId) return;
+    if (!confirm('EMERGENCY KILL SWITCH: Forcefully terminate all running agents and background tasks immediately?')) return;
+    setIsExpActionLoading(true);
+    setError(null);
+    try {
+      await api.killExperiment(selectedExpId, false);
+      await fetchExperimentDetail(selectedExpId);
+      await loadGlobalData();
+    } catch (err: any) {
+      setError(err.message || 'Emergency kill switch failed');
+    } finally {
+      setIsExpActionLoading(false);
+    }
+  };
+
+  // Restore Baseline Snapshot
+  const handleRestoreBaseline = async () => {
+    if (!selectedExpId) return;
+    if (!confirm('RESTORE BASELINE: Restore all assigned laboratory VMs to pre-experiment snapshot and verify health?')) return;
+    setIsExpActionLoading(true);
+    setError(null);
+    try {
+      await api.restoreExperimentBaseline(selectedExpId, true);
+      await fetchExperimentDetail(selectedExpId);
+      await loadGlobalData();
+    } catch (err: any) {
+      setError(err.message || 'Failed to restore baseline snapshot');
+    } finally {
+      setIsExpActionLoading(false);
+    }
+  };
+
 
   // Delete Experiment
   const handleDeleteExperiment = async (expId: string) => {
@@ -951,6 +1332,33 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
           </div>
 
           <form onSubmit={handleCreateExperiment} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* Scenario Pre-Set Selector */}
+            <div>
+              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#38bdf8', marginBottom: '6px' }}>
+                Pre-Configured Laboratory Scenario
+              </label>
+              <select
+                value={selectedScenarioId}
+                onChange={(e) => handleSelectScenario(e.target.value)}
+                style={{
+                  width: '100%',
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  backgroundColor: '#090d16',
+                  border: '1px solid #38bdf8',
+                  color: '#ffffff',
+                  fontSize: '0.85rem',
+                }}
+              >
+                <option value="">Custom User-Defined Scenario</option>
+                {scenarios.map((s) => (
+                  <option key={s.scenario_id} value={s.scenario_id}>
+                    {s.name} ({s.category})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '16px' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '6px' }}>
@@ -972,6 +1380,7 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
                   }}
                 />
               </div>
+
 
               <div>
                 <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '6px' }}>
@@ -1174,7 +1583,33 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
               ))}
             </div>
 
+            {/* Snapshot & Recovery Policy */}
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                backgroundColor: '#090d16',
+                padding: '12px 16px',
+                borderRadius: '8px',
+                border: '1px solid #1e293b',
+              }}
+            >
+              <input
+                type="checkbox"
+                id="autoRestoreCheck"
+                checked={autoRestore}
+                onChange={(e) => setAutoRestore(e.target.checked)}
+                style={{ cursor: 'pointer', accentColor: '#38bdf8', width: '16px', height: '16px' }}
+              />
+              <label htmlFor="autoRestoreCheck" style={{ fontSize: '0.8rem', color: '#cbd5e1', cursor: 'pointer' }}>
+                <strong style={{ color: '#38bdf8' }}>Automatic Baseline Snapshot Recovery:</strong> Automatically restore all assigned VMs to their clean pre-experiment baseline snapshot when the experiment terminates.
+              </label>
+            </div>
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
+
               <button
                 type="button"
                 onClick={() => setShowBuilder(false)}
@@ -1302,51 +1737,190 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
               </p>
             </div>
 
-            {/* Action Buttons */}
-            <div style={{ display: 'flex', gap: '10px' }}>
-              {selectedExpDetail.status === 'running' ? (
-                <button
-                  onClick={handleStopExperiment}
-                  disabled={isExpActionLoading}
+            {/* Action Buttons & Phase 4 Controls */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {selectedExpDetail.baseline_snapshot && (
+                <span
+                  title="Pre-experiment baseline snapshot point"
                   style={{
-                    padding: '8px 18px',
-                    borderRadius: '8px',
-                    backgroundColor: '#ef4444',
-                    color: '#ffffff',
-                    border: 'none',
-                    fontWeight: 600,
-                    fontSize: '0.85rem',
-                    cursor: 'pointer',
+                    fontSize: '0.72rem',
+                    color: '#94a3b8',
+                    backgroundColor: '#090d16',
+                    padding: '6px 10px',
+                    borderRadius: '6px',
+                    border: '1px solid #1e293b',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: '6px',
+                    gap: '4px',
                   }}
                 >
-                  <Square size={16} /> Stop Experiment
-                </button>
-              ) : (
-                <button
-                  onClick={handleStartExperiment}
-                  disabled={isExpActionLoading}
-                  style={{
-                    padding: '8px 22px',
-                    borderRadius: '8px',
-                    backgroundColor: '#38bdf8',
-                    color: '#0f172a',
-                    border: 'none',
-                    fontWeight: 700,
-                    fontSize: '0.85rem',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                  }}
-                >
-                  <Play size={16} /> Run Concurrent Experiment
-                </button>
+                  <Server size={12} color="#38bdf8" /> Baseline: <strong style={{ color: '#ffffff' }}>{selectedExpDetail.baseline_snapshot}</strong>
+                </span>
               )}
+
+              {selectedExpDetail.status === 'running' ? (
+                <>
+                  <button
+                    onClick={handleStopExperiment}
+                    disabled={isExpActionLoading}
+                    style={{
+                      padding: '8px 16px',
+                      borderRadius: '8px',
+                      backgroundColor: '#f59e0b',
+                      color: '#0f172a',
+                      border: 'none',
+                      fontWeight: 700,
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Square size={15} /> Stop
+                  </button>
+                  <button
+                    onClick={handleEmergencyKill}
+                    disabled={isExpActionLoading}
+                    title="Forcefully halts all agents and background tasks immediately"
+                    style={{
+                      padding: '8px 16px',
+                      borderRadius: '8px',
+                      backgroundColor: '#ef4444',
+                      color: '#ffffff',
+                      border: 'none',
+                      fontWeight: 700,
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <ShieldAlert size={15} /> Emergency Kill
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    onClick={handleStartExperiment}
+                    disabled={isExpActionLoading}
+                    style={{
+                      padding: '8px 20px',
+                      borderRadius: '8px',
+                      backgroundColor: '#38bdf8',
+                      color: '#0f172a',
+                      border: 'none',
+                      fontWeight: 700,
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Play size={15} /> Run Concurrent Experiment
+                  </button>
+                  <button
+                    onClick={handleRestoreBaseline}
+                    disabled={isExpActionLoading}
+                    title="Restore all target VMs to clean baseline snapshot"
+                    style={{
+                      padding: '8px 14px',
+                      borderRadius: '8px',
+                      backgroundColor: '#1e293b',
+                      border: '1px solid #334155',
+                      color: '#e2e8f0',
+                      fontWeight: 600,
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <RotateCcw size={14} color="#34d399" /> Restore Baseline
+                  </button>
+                </>
+              )}
+
+              <button
+                onClick={() => setIsReproModalOpen(true)}
+                title="Export complete JSON configuration to reproduce this exact run"
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: '8px',
+                  backgroundColor: '#1e293b',
+                  border: '1px solid #334155',
+                  color: '#e2e8f0',
+                  fontWeight: 600,
+                  fontSize: '0.82rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+              >
+                <FileJson size={14} color="#a78bfa" /> Reproduce
+              </button>
             </div>
           </div>
+
+          {/* View Mode Switcher */}
+          <div
+            style={{
+              display: 'flex',
+              gap: '10px',
+              borderBottom: '1px solid #1e293b',
+              paddingBottom: '12px',
+            }}
+          >
+            <button
+              onClick={() => setActiveViewTab('telemetry')}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '8px 16px',
+                borderRadius: '6px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                border: 'none',
+                backgroundColor: activeViewTab === 'telemetry' ? '#38bdf8' : '#1e293b',
+                color: activeViewTab === 'telemetry' ? '#0f172a' : '#94a3b8',
+              }}
+            >
+              <Terminal size={15} /> Live Telemetry & Terminals
+            </button>
+            <button
+              onClick={() => setActiveViewTab('evaluation')}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '8px 16px',
+                borderRadius: '6px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                border: 'none',
+                backgroundColor: activeViewTab === 'evaluation' ? '#38bdf8' : '#1e293b',
+                color: activeViewTab === 'evaluation' ? '#0f172a' : '#94a3b8',
+              }}
+            >
+              <Award size={15} /> Objective Performance Evaluation
+            </button>
+          </div>
+
+          {activeViewTab === 'evaluation' ? (
+            <EvaluationPanel
+              experimentId={selectedExpDetail.id}
+              isExperimentRunning={selectedExpDetail.status === 'running'}
+            />
+          ) : (
+            <>
+
 
           {/* ACTIVE AGENTS REAL-TIME EXECUTION PANELS */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))', gap: '18px' }}>
@@ -1579,18 +2153,51 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
                     </div>
                   ) : null}
 
-                  {/* Individual Agent Final Conclusion Card */}
-                  {agent.final_conclusion && (
-                    <div style={{ backgroundColor: 'rgba(52, 211, 153, 0.08)', border: '1px solid #34d39966', borderRadius: '8px', padding: '12px 14px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '6px' }}>
-                        <Sparkles size={14} color="#34d399" />
-                        <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#34d399' }}>
-                          Agent Evidence-Based Conclusion
+                  {/* Individual Agent Summary / Conclusion Card (shows on completion OR failure) */}
+                  {(agent.final_conclusion || agent.status === 'failed' || agent.error_message) && (
+                    <div
+                      style={{
+                        backgroundColor: agent.status === 'failed' ? 'rgba(244, 63, 94, 0.08)' : 'rgba(52, 211, 153, 0.08)',
+                        border: `1px solid ${agent.status === 'failed' ? '#f43f5e66' : '#34d39966'}`,
+                        borderRadius: '8px',
+                        padding: '12px 14px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {agent.status === 'failed' ? <AlertTriangle size={14} color="#f43f5e" /> : <Sparkles size={14} color="#34d399" />}
+                          <span
+                            style={{
+                              fontSize: '0.75rem',
+                              fontWeight: 700,
+                              color: agent.status === 'failed' ? '#f43f5e' : '#34d399',
+                            }}
+                          >
+                            {agent.status === 'failed' ? 'Agent Failure Summary' : 'Agent Evidence-Based Conclusion'}
+                          </span>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: '4px',
+                            backgroundColor: agent.status === 'failed' ? 'rgba(244, 63, 94, 0.2)' : 'rgba(52, 211, 153, 0.2)',
+                            color: agent.status === 'failed' ? '#fca5a5' : '#a7f3d0',
+                            border: `1px solid ${agent.status === 'failed' ? '#f43f5e44' : '#34d39944'}`,
+                          }}
+                        >
+                          {agent.status.toUpperCase()}
                         </span>
                       </div>
                       <p style={{ margin: 0, fontSize: '0.78rem', color: '#e2e8f0', lineHeight: 1.45 }}>
-                        {agent.final_conclusion}
+                        {agent.final_conclusion || agent.error_message || 'Agent stopped due to an execution error.'}
                       </p>
+                      {agent.error_message && agent.final_conclusion && agent.final_conclusion !== agent.error_message && (
+                        <div style={{ marginTop: '8px', fontSize: '0.72rem', color: '#fca5a5', fontFamily: 'monospace' }}>
+                          Error: {agent.error_message}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1764,6 +2371,8 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
 
             {/* Terminal Window with Live Streaming Chunks */}
             <div
+              ref={terminalBodyRef}
+              onScroll={handleTerminalScroll}
               style={{
                 backgroundColor: '#050811',
                 border: '1px solid #1e293b',
@@ -1791,7 +2400,7 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#38bdf8' }}>
                       <span style={{ color: '#64748b' }}>[{new Date(log.timestamp).toLocaleTimeString()}]</span>
                       <span style={{ color: '#34d399', fontWeight: 'bold' }}>{log.agentId}@{activeVmTerminalTab}$</span>
-                      <span>{log.tool}: {log.command}</span>
+                      <span style={{ color: '#f8fafc', fontWeight: 600 }}>{log.command || log.tool}</span>
                       {log.isRunning && (
                         <span style={{ fontSize: '0.7rem', color: '#fbbf24', display: 'flex', alignItems: 'center', gap: '4px' }}>
                           <Activity size={12} className="animate-spin" /> executing...
@@ -1816,7 +2425,6 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
                   </div>
                 ))
               )}
-              <div ref={terminalEndRef} />
             </div>
           </section>
 
@@ -1844,6 +2452,8 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
               <MarkdownReportViewer markdown={selectedExpDetail.final_conclusion} />
             </section>
           )}
+          </>
+          )}
         </div>
       ) : (
         <div
@@ -1864,6 +2474,21 @@ export const ExperimentDashboard: React.FC<ExperimentDashboardProps> = ({ vms, m
           </p>
         </div>
       )}
+
+      {/* Audit Log Modal */}
+      <AuditLogModal
+        isOpen={isAuditModalOpen}
+        onClose={() => setIsAuditModalOpen(false)}
+        experimentId={selectedExpDetail?.id}
+      />
+
+      {/* Reproducibility Export Modal */}
+      <ReproducibilityModal
+        isOpen={isReproModalOpen}
+        onClose={() => setIsReproModalOpen(false)}
+        experimentId={selectedExpDetail?.id || ''}
+      />
     </div>
   );
 };
+

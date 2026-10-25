@@ -129,16 +129,74 @@ class Database:
                     """
                 )
 
-                # Safe migrations for existing databases
-                try:
-                    conn.execute("ALTER TABLE experiments ADD COLUMN final_conclusion TEXT;")
-                except Exception:
-                    pass
+                # 4. Standalone Agents table (Phase 2 Task Persistence across restarts)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS standalone_agents (
+                        id TEXT PRIMARY KEY,
+                        role TEXT NOT NULL,
+                        vm_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'idle',
+                        iteration_limit INTEGER NOT NULL DEFAULT 10,
+                        current_iteration INTEGER NOT NULL DEFAULT 0,
+                        command_timeout INTEGER NOT NULL DEFAULT 60,
+                        error_message TEXT,
+                        final_conclusion TEXT,
+                        allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+                        history_json TEXT NOT NULL DEFAULT '[]',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
 
-                try:
-                    conn.execute("ALTER TABLE experiment_agents ADD COLUMN final_conclusion TEXT;")
-                except Exception:
-                    pass
+                # 5. Structured Audit Logs table
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        experiment_id TEXT,
+                        agent_id TEXT,
+                        vm_id TEXT,
+                        event_type TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        actor TEXT NOT NULL DEFAULT 'system',
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        timestamp TEXT NOT NULL
+                    );
+                    """
+                )
+
+                # 6. Experiment Evaluations table
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS experiment_evaluations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        experiment_id TEXT UNIQUE NOT NULL,
+                        scenario_id TEXT,
+                        metrics_json TEXT NOT NULL DEFAULT '{}',
+                        summary TEXT,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (experiment_id) REFERENCES experiments(id) ON DELETE CASCADE
+                    );
+                    """
+                )
+
+                # Safe migrations for existing databases
+                for col_sql in [
+                    "ALTER TABLE experiments ADD COLUMN final_conclusion TEXT;",
+                    "ALTER TABLE experiments ADD COLUMN scenario_id TEXT;",
+                    "ALTER TABLE experiments ADD COLUMN baseline_snapshot TEXT;",
+                    "ALTER TABLE experiments ADD COLUMN auto_restore INTEGER DEFAULT 0;",
+                    "ALTER TABLE experiments ADD COLUMN recovery_status TEXT;",
+                    "ALTER TABLE experiments ADD COLUMN recovery_duration REAL;",
+                    "ALTER TABLE experiment_agents ADD COLUMN final_conclusion TEXT;",
+                ]:
+                    try:
+                        conn.execute(col_sql)
+                    except Exception:
+                        pass
 
                 # Indices
                 conn.execute(
@@ -149,6 +207,12 @@ class Database:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_exp_events_timestamp ON experiment_events(timestamp);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_audit_logs_exp_id ON audit_logs(experiment_id);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);"
                 )
 
             logger.info(f"Initialized SQLite database at {self.db_path}")

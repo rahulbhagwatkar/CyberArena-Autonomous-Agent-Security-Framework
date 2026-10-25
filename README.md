@@ -12,13 +12,18 @@
 │   • Phase 1: VM Infrastructure & Live Terminal Controls                         │
 │   • Phase 2: Local Inference Diagnostics & Model Selector                       │
 │   • Phase 3: Real-Time Multi-Agent Experimentation & Observability              │
+│   • Phase 4: Autonomous Simulation Lab, Scenarios, Recovery & Evaluation        │
 └────────────────────────────────────────┬────────────────────────────────────────┘
                                          │ HTTP REST / SSE / WebSockets
                                          ▼
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │                           CyberArena Backend (FastAPI)                          │
-│   • Agent Service: Autonomous ReAct loop (Thought → Tool Call → Observation)   │
+│   • Scenario Engine: Configuration-driven scenarios (configs/scenarios/)        │
+│   • Agent Service: Autonomous ReAct loop with SQLite persistence               │
 │   • Experiment Orchestrator: Multi-agent concurrent execution & scheduling      │
+│   • Objective Evaluation: Factual completion rate, detection latency & scorecard│
+│   • Snapshot & Recovery: Automatic & manual baseline restoration pipeline       │
+│   • Immutable Audit Logger: Security checks, snapshots, recoveries & kills      │
 │   • Tool Registry & Security Policy: Guardrails against destructive operations  │
 │   • VM Service: Lifecycle management, snapshot management, and SSH isolation    │
 └──────────────────┬──────────────────────────────────────────────┬───────────────┘
@@ -40,14 +45,19 @@
 
 ## Key Capabilities
 
-- **Strict Hypervisor & Network Isolation**: Target virtual machines operate on an isolated Host-Only subnet (`192.168.32.0/24`). All guest operations execute via Paramiko SSH into Ubuntu Linux. The host OS is strictly protected—no host commands can ever be executed by agents.
+- **Strict Hypervisor & Network Isolation**: Target virtual machines operate on an isolated Host-Only subnet (`192.168.32.0/24`). Public networks and unauthorized IP ranges are strictly rejected. The host OS is completely insulated—no host commands can ever be executed.
 - **Local Inference Engine**: Powered by locally installed Ollama models (`qwen2.5:1.5b`, `llama3.2:1b`, `llama3.2:3b`, `qwen3:4b`). No API keys or external cloud dependencies required.
 - **Autonomous Multi-Agent ReAct Execution**: Agents independently plan steps, execute guest commands, observe actual outputs, adapt strategies based on errors, and synthesize evidence-backed final conclusions.
+- **Configuration-Driven Scenarios**: Declarative scenario files in `configs/scenarios/` defining multi-node environments, setup/cleanup commands, agent templates, limits, and success criteria.
+- **Snapshot Baseline & Recovery Pipeline**: Automatically creates clean baseline snapshots before experiments, optionally auto-restores VMs upon completion, and verifies post-recovery health.
+- **Objective Performance Evaluation Engine**: Calculates factual metrics without subjective bias: completion percentage, execution duration, action validity, earliest detection latency, response latency, and per-agent scorecards.
+- **Immutable Audit Logging**: Every security check, VM operation, baseline snapshot, recovery event, and emergency kill switch trigger is recorded immutably to SQLite.
+- **Full Reproducibility & Telemetry Export**: One-click export of complete JSON specifications to reproduce any experiment run identically.
+- **Phase 2 Task Persistence**: Standalone agents and task histories are stored in SQLite and hydrated upon backend restart.
 - **Privileged Guest Tools with Auto-Elevation**: Built-in tools for administrative tasks (`execute_command`, `install_package`, `restart_service`, `modify_system_config`, `create_user`, `read_file`, `write_file`, `list_directory`). Commands encountering permission denials automatically elevate via `sudo` where permitted.
+- **Emergency Kill Switch**: Instant forceful halt of all running agents and coordinator tasks via REST API and web UI.
 - **Destructive Operation Guardrails**: Strict policy guards intercept and reject potentially destructive commands (such as `rm -rf /`, `mkfs.*`, raw disk block overwrites, fork bombs, and system shutdowns).
-- **Anti-Repetition Intelligence**: System prompts and execution loops actively prevent models from repeating failed tool calls or invalid arguments.
-- **Real-Time Observability**: Live terminal outputs, model thoughts, tool invocations, and execution timelines stream directly to the browser in real time.
-- **Snapshot Rollback**: Instant snapshot creation and state restoration to guarantee a clean baseline between experiment runs.
+
 
 ---
 
@@ -308,3 +318,6 @@ VBoxManage snapshot cyberarena-vm-02 take baseline-clean
 ## License
 
 This project is developed for cybersecurity research, AI safety testing, and automated security experimentation.
+
+## Author:
+- SS-2005 (Sahil Shaikh)

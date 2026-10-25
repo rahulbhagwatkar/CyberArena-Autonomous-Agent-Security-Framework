@@ -62,7 +62,7 @@ export const Navbar: React.FC<NavbarProps> = ({ maxVM, configuredCount, onRefres
                   textTransform: 'uppercase',
                 }}
               >
-                Phase 1: VM Infrastructure
+                LLM + VM Infrastructure
               </span>
             </div>
             <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>

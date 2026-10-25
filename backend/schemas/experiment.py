@@ -41,6 +41,10 @@ class ExperimentEventType(str, Enum):
     EXPERIMENT_COMPLETED = "experiment_completed"
     EXPERIMENT_STOPPED = "experiment_stopped"
     EXPERIMENT_FAILED = "experiment_failed"
+    EXPERIMENT_KILLED = "experiment_killed"
+    EXPERIMENT_RECOVERY_STARTED = "experiment_recovery_started"
+    EXPERIMENT_RECOVERY_COMPLETED = "experiment_recovery_completed"
+    EXPERIMENT_RECOVERY_FAILED = "experiment_recovery_failed"
 
 
 class ExperimentAgentConfig(BaseModel):
@@ -55,7 +59,15 @@ class ExperimentAgentConfig(BaseModel):
 class ExperimentCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120, description="Experiment display name")
     description: Optional[str] = Field(None, max_length=500, description="Optional experiment description")
+    scenario_id: Optional[str] = Field(None, description="Associated scenario definition ID if launched from scenario")
     agents: List[ExperimentAgentConfig] = Field(..., min_length=1, description="List of agent configurations")
+    baseline_snapshot: Optional[str] = Field(None, description="Existing baseline snapshot name or auto-created if enabled")
+    snapshot_before_run: bool = Field(default=True, description="Create baseline snapshot before executing")
+    auto_restore: bool = Field(default=False, description="Automatically restore baseline snapshot upon completion")
+    agent_timeout: int = Field(default=300, ge=30, le=1800, description="Max total agent execution timeout in seconds")
+    experiment_timeout: int = Field(default=600, ge=60, le=3600, description="Max total experiment duration in seconds")
+    output_size_limit: int = Field(default=20000, ge=1000, le=100000, description="Max output size returned per command")
+    tool_invocation_limit: int = Field(default=50, ge=5, le=200, description="Max total tool invocations allowed per agent")
 
 
 class ExperimentAgentState(BaseModel):
@@ -78,20 +90,27 @@ class ExperimentSummary(BaseModel):
     id: str
     name: str
     description: Optional[str] = None
+    scenario_id: Optional[str] = None
     status: ExperimentStatus
     agent_count: int
     created_at: str
     updated_at: str
     completed_at: Optional[str] = None
     duration_seconds: Optional[float] = None
+    recovery_status: Optional[str] = None
 
 
 class ExperimentDetail(BaseModel):
     id: str
     name: str
     description: Optional[str] = None
+    scenario_id: Optional[str] = None
     status: ExperimentStatus
     agents: List[ExperimentAgentState] = Field(default_factory=list)
+    baseline_snapshot: Optional[str] = None
+    auto_restore: bool = False
+    recovery_status: Optional[str] = None
+    recovery_duration: Optional[float] = None
     final_conclusion: Optional[str] = None
     created_at: str
     updated_at: str

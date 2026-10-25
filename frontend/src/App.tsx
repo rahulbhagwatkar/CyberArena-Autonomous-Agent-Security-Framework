@@ -258,9 +258,10 @@ export const App: React.FC = () => {
             }}
           >
             <Layers size={16} />
-            Multi-Agent Experiments (Phase 3)
+            Simulation Laboratory (Phase 3)
           </button>
         </div>
+
 
         {activeTab === 'vms' ? (
           <div>

@@ -1,7 +1,10 @@
 import asyncio
 import json
+import re
 import threading
 import uuid
+import ipaddress
+import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, AsyncIterator, Any
 from fastapi import WebSocket
@@ -22,6 +25,9 @@ from backend.schemas.experiment import (
 )
 from backend.services.llm_service import LLMService
 from backend.services.vm_service import VMService
+from backend.services.audit_service import AuditService, get_audit_service
+from backend.services.scenario_service import ScenarioService
+from backend.services.evaluation_service import EvaluationService
 from backend.tools.registry import ToolRegistry, default_tool_registry
 from backend.utils.logger import logger
 
@@ -47,6 +53,10 @@ class ExperimentEventBroadcaster:
     def register_ws_queue(self, experiment_id: str) -> asyncio.Queue:
         """Register a new FIFO queue for a connected WebSocket client."""
         q: asyncio.Queue = asyncio.Queue()
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         with self._lock:
             if experiment_id not in self._ws_queues:
                 self._ws_queues[experiment_id] = []
@@ -63,8 +73,8 @@ class ExperimentEventBroadcaster:
 
     def publish(self, event: ExperimentEvent) -> None:
         """Publish an experiment event to all WebSocket and SSE listeners and record to DB."""
-        # 1. Persist to SQLite repository
-        if self.repository:
+        # 1. Persist lifecycle & structural events to SQLite repository (skip high-frequency streaming chunks for speed)
+        if self.repository and event.event_type not in ("llm_chunk", "agent_tool_output_chunk"):
             try:
                 self.repository.add_event(event)
             except Exception as e:
@@ -75,7 +85,7 @@ class ExperimentEventBroadcaster:
             sse_queues = list(self._sse_subscribers.get(event.experiment_id, []))
             ws_queues = list(self._ws_queues.get(event.experiment_id, []))
 
-        # 3. Dispatch to SSE queues
+        # 3. Dispatch to SSE queues immediately without blocking
         for q in sse_queues:
             try:
                 if self._loop and self._loop.is_running():
@@ -116,7 +126,6 @@ class ExperimentEventBroadcaster:
                 ]
                 for pe in past_events:
                     yield pe
-                    await asyncio.sleep(0.001)
             except Exception as e:
                 logger.debug(f"Error fetching past events for SSE replay: {e}")
 
@@ -158,24 +167,31 @@ class ExperimentService:
         vm_service: VMService,
         tool_registry: Optional[ToolRegistry] = None,
         repository: Optional[ExperimentRepository] = None,
+        audit_service: Optional[AuditService] = None,
+        scenario_service: Optional[ScenarioService] = None,
+        evaluation_service: Optional[EvaluationService] = None,
     ):
         self.llm_service = llm_service
         self.vm_service = vm_service
         self.tool_registry = tool_registry or default_tool_registry
         self.repository = repository or ExperimentRepository()
+        self.audit_service = audit_service or get_audit_service()
+        self.scenario_service = scenario_service or ScenarioService()
+        self.evaluation_service = evaluation_service or EvaluationService(repository=self.repository)
         self.broadcaster = ExperimentEventBroadcaster(repository=self.repository)
 
         # Active in-memory experiment runtimes: experiment_id -> dict of agents
         self._active_agents: Dict[str, Dict[str, Agent]] = {}
         self._active_tasks: Dict[str, asyncio.Task] = {}
-        # Concurrency control for local LLM inference safety - allow true concurrent execution
-        self._parallelism = max(self.llm_service.registry_config.llm_parallelism, 4)
-        self._inference_lock = threading.Semaphore(self._parallelism)
+        # Concurrency control for local LLM inference on CPU: serialize prompt evaluations to maximize CPU throughput
+        # and prevent multi-agent CPU thread contention and Ollama timeouts, while VM operations remain concurrent
+        self._inference_lock = threading.Semaphore(1)
 
     def create_experiment(self, req: ExperimentCreateRequest) -> ExperimentDetail:
         """
         Dynamically validate and create a new multi-agent experiment.
         Enforces 1 -> max_vm agents, unique VMs per agent, and registry validation.
+        Enforces strict private/host-only network isolation.
         """
         sys_config = self.vm_service.get_system_config()
         max_vm = sys_config.max_vm
@@ -197,12 +213,25 @@ class ExperimentService:
                 f"Each agent in an experiment must be assigned to a unique VM. Duplicates found in: {assigned_vms}"
             )
 
-        # 3. Validate VM existence
+        # 3. Validate VM existence & private host-only network isolation
         for vm_id in assigned_vms:
             if vm_id not in configured_vm_ids:
                 raise ValueError(
                     f"Assigned VM '{vm_id}' is not configured in the laboratory VM registry ({configured_vm_ids})."
                 )
+            try:
+                vm_info = self.vm_service.get_vm(vm_id)
+                host_ip = getattr(vm_info, "ssh_host", None)
+                if host_ip:
+                    ip_obj = ipaddress.ip_address(host_ip)
+                    if not ip_obj.is_private:
+                        raise ValueError(
+                            f"Security isolation boundary violation: Assigned VM '{vm_id}' IP ({host_ip}) is not a private/host-only network address."
+                        )
+            except ValueError as ip_err:
+                if "Security isolation boundary violation" in str(ip_err):
+                    raise
+                logger.warning(f"VM '{vm_id}' IP address evaluation note: {ip_err}")
 
         # 4. Validate models and tools
         agents_data: List[Dict[str, Any]] = []
@@ -234,10 +263,26 @@ class ExperimentService:
             description=req.description,
             agents=agents_data,
             raw_config=req.model_dump(),
+            scenario_id=req.scenario_id,
+            baseline_snapshot=req.baseline_snapshot,
+            auto_restore=req.auto_restore,
         )
 
         logger.info(
             f"Created Experiment '{exp_id}' ('{req.name}') with {len(agents_data)} agents on VMs: {assigned_vms}"
+        )
+
+        # Record audit log
+        self.audit_service.record(
+            event_type="lifecycle",
+            action="create_experiment",
+            experiment_id=exp_id,
+            details={
+                "name": req.name,
+                "agent_count": len(agents_data),
+                "vms": assigned_vms,
+                "scenario_id": req.scenario_id,
+            },
         )
 
         # 6. Publish creation event
@@ -323,9 +368,77 @@ class ExperimentService:
                 f"Cannot start experiment: One or more selected models are not installed in local Ollama: {missing_desc}. Please install them before running."
             )
 
-        # Update experiment status to running
+        # Update experiment status to running immediately and configure event loop
         self.repository.update_experiment_status(experiment_id, ExperimentStatus.RUNNING)
-        self.broadcaster.set_loop(asyncio.get_running_loop())
+        try:
+            self.broadcaster.set_loop(asyncio.get_running_loop())
+        except Exception:
+            pass
+
+        # Immediately publish preparation events for each agent so UI provides instant live feedback
+        for a_conf in exp.agents:
+            self.broadcaster.publish(
+                ExperimentEvent(
+                    experiment_id=experiment_id,
+                    agent_id=a_conf.agent_id,
+                    vm_id=a_conf.vm_id,
+                    event_type=ExperimentEventType.AGENT_STATUS_UPDATED,
+                    iteration=0,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    content=f"Verifying {a_conf.vm_id} isolation and creating baseline snapshot...",
+                    status="preparing",
+                    summary="Preparing VM & Baseline Snapshot...",
+                    data={"phase": "preparing", "vm_id": a_conf.vm_id},
+                )
+            )
+
+        # 1. Pre-experiment VM health verification
+        for a_conf in exp.agents:
+            try:
+                health = self.vm_service.health_check(a_conf.vm_id)
+                is_ok = getattr(health, "healthy", None)
+                if is_ok is None:
+                    is_ok = getattr(health, "is_running", True) and getattr(health, "ssh_reachable", True)
+                if not is_ok:
+                    raise ValueError(f"Pre-experiment health check failed for VM '{a_conf.vm_id}': {getattr(health, 'message', 'Unhealthy')}")
+
+            except Exception as h_err:
+                logger.warning(f"Pre-experiment VM health check notification for '{a_conf.vm_id}': {h_err}")
+
+        # 2. Pre-experiment baseline snapshot
+        baseline_snap = exp.baseline_snapshot or f"baseline-{experiment_id}"
+        for a_conf in exp.agents:
+            try:
+                self.vm_service.snapshot(
+                    a_conf.vm_id,
+                    snapshot_name=baseline_snap,
+                    description=f"Pre-experiment baseline snapshot for {experiment_id}",
+                )
+                self.audit_service.record(
+                    event_type="snapshot",
+                    action="create_baseline_snapshot",
+                    experiment_id=experiment_id,
+                    vm_id=a_conf.vm_id,
+                    details={"snapshot_name": baseline_snap},
+                )
+            except Exception as snap_err:
+                logger.warning(f"Pre-experiment snapshot notice for VM '{a_conf.vm_id}': {snap_err}")
+        self.repository.update_experiment_snapshot(experiment_id, baseline_snap)
+
+        # 3. Scenario initial state preparation if scenario attached
+        if exp.scenario_id:
+            try:
+                scen = self.scenario_service.get_scenario(exp.scenario_id)
+                vm_map = {a.vm_id: a.vm_id for a in exp.agents}
+                prep_res = self.scenario_service.prepare_environment(scen, self.vm_service, vm_map)
+                self.audit_service.record(
+                    event_type="lifecycle",
+                    action="prepare_scenario_environment",
+                    experiment_id=experiment_id,
+                    details={"scenario_id": exp.scenario_id, "setup_results": prep_res},
+                )
+            except Exception as scen_err:
+                logger.warning(f"Scenario environment setup warning for '{exp.scenario_id}': {scen_err}")
 
         # Instantiate independent Agent objects
         agents_map: Dict[str, Agent] = {}
@@ -373,6 +486,14 @@ class ExperimentService:
 
         self._active_agents[experiment_id] = agents_map
 
+        # Audit log start
+        self.audit_service.record(
+            event_type="lifecycle",
+            action="start_experiment",
+            experiment_id=experiment_id,
+            details={"agent_count": len(agents_map), "vms": [a.vm_id for a in agents_map.values()]},
+        )
+
         # Broadcast experiment started
         self.broadcaster.publish(
             ExperimentEvent(
@@ -419,6 +540,21 @@ class ExperimentService:
                 logger.error(f"[{experiment_id}] Agent '{agent.agent_id}' failed: {e}")
                 agent.status = AgentStatus.FAILED
                 agent.error_message = str(e)
+                if not agent.final_conclusion:
+                    agent.final_conclusion = f"Agent failed on VM '{agent.vm_id}': {e}"
+                self.broadcaster.publish(
+                    ExperimentEvent(
+                        experiment_id=experiment_id,
+                        agent_id=agent.agent_id,
+                        event_type=ExperimentEventType.AGENT_FAILED,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        content=str(e),
+                        error=str(e),
+                        status="failed",
+                        conclusion=agent.final_conclusion,
+                        vm_id=agent.vm_id,
+                    )
+                )
             finally:
                 # Persist final agent state to SQLite
                 try:
@@ -467,14 +603,24 @@ class ExperimentService:
                 c = a.final_conclusion or "No conclusion generated."
                 steps_cnt = len(a.history)
                 succ_cnt = sum(1 for s in a.history if s.success)
+                fail_cnt = steps_cnt - succ_cnt
                 a_stat = a.status.value if hasattr(a.status, 'value') else str(a.status)
+
+                actions_executed = []
+                for idx, s in enumerate(a.history):
+                    cmd_info = s.action.parameters.get("command") if isinstance(s.action.parameters, dict) and "command" in s.action.parameters else json.dumps(s.action.parameters)
+                    obs_snippet = s.observation[:140].replace("\n", " ").strip() if s.observation else ""
+                    actions_executed.append(f"  Step {idx+1}: Tool='{s.action.tool}', Target='{cmd_info}', Success={s.success}, Output='{obs_snippet}'")
+
+                actions_text = "\n".join(actions_executed) if actions_executed else "  No tool actions executed."
 
                 details = [
                     f"Agent: {a.agent_id} | Assigned VM: {a.vm_id} | Status: {a_stat}",
-                    f"Role/Objective: {a.role}",
+                    f"Assigned Role / Objective: {a.role}",
                     f"Iterations: {a.current_iteration}/{a.iteration_limit} (Iteration Limit Reached: {a.iteration_limit_reached})",
-                    f"Steps Executed: {steps_cnt} (Successful: {succ_cnt}/{steps_cnt})",
-                    f"Conclusion Summary: {c}",
+                    f"Steps Metric: {steps_cnt} steps executed ({succ_cnt} succeeded, {fail_cnt} failed)",
+                    f"Actions Taken:\n{actions_text}",
+                    f"Reported Conclusion Summary: {c}",
                 ]
                 if getattr(a, "structured_conclusion", None):
                     sc = a.structured_conclusion
@@ -491,17 +637,25 @@ class ExperimentService:
             agents_summary_text = "\n\n".join(agents_summary_lines)
 
             exp_prompt = (
-                f"You are the CyberArena Experiment Orchestrator reviewing a completed multi-agent experiment.\n"
+                f"You are the CyberArena Experiment Orchestrator evaluating a completed multi-agent experiment.\n"
                 f"Experiment Name: '{exp.name}'\n"
                 f"Description: {exp.description or 'None'}\n\n"
-                f"Agent Execution Summary & Discovered Evidence:\n"
+                f"AGENT TELEMETRY, ACTIONS & DISCOVERED EVIDENCE:\n"
                 f"{agents_summary_text}\n\n"
-                f"Synthesize an authoritative, structured markdown experiment report with these exact sections:\n"
+                f"Synthesize an authoritative, structured, transparent markdown experiment report with these EXACT sections:\n\n"
                 f"### Overall Experiment Summary\n"
+                f"Provide a concise executive overview of the simulation, overall objectives, participating agents, and whether the collective objectives were accomplished or encountered roadblocks.\n\n"
                 f"### Key Findings\n"
+                f"List concrete technical discoveries, open ports, identified network nodes, or security states backed by the observable outputs.\n\n"
                 f"### Per-Agent Observations\n"
-                f"### Limitations & Security Observations\n\n"
-                f"Be factual, concise, and professional. Base findings strictly on the agents' reported conclusions, concrete evidence, and metrics. If an agent reached its iteration limit, clearly treat its findings as partial rather than complete."
+                f"For EACH participating agent, you MUST explicitly provide:\n"
+                f"- **Agent**: Name and assigned VM\n"
+                f"- **Assigned Objective**: The specific mission or goal assigned to the agent\n"
+                f"- **Actions Taken**: Clear summary of what commands and tools the agent ran (including any failed commands)\n"
+                f"- **Objective Status & Verdict**: Explicitly state whether the objective was **SUCCESSFUL**, **PARTIALLY SUCCESSFUL**, or **FAILED**, followed by the justification based on evidence.\n\n"
+                f"### Limitations & Security Observations\n"
+                f"Detail any execution obstacles, missing utilities (e.g. command not found), hit iteration limits, or unresolved actions.\n\n"
+                f"STRICT RULES: Do not include markdown code fence wrappers (```markdown). Base all statements strictly on the evidence above."
             )
 
             default_model = self.llm_service.registry_config.default_model
@@ -521,29 +675,63 @@ class ExperimentService:
         except Exception as syn_err:
             logger.warning(f"[{experiment_id}] Experiment LLM synthesis failed: {syn_err}")
             all_findings = []
-            all_errors = []
+            all_limitations = []
+            agent_sections = []
+
             for a in agents_map.values():
+                steps_cnt = len(a.history)
+                succ_cnt = sum(1 for s in a.history if s.success)
+                fail_cnt = steps_cnt - succ_cnt
+                a_stat = a.status.value if hasattr(a.status, 'value') else str(a.status)
+
+                # Determine objective status
+                if a.status == AgentStatus.FAILED:
+                    obj_status = "**FAILED** - Agent encountered an unrecoverable runtime error."
+                elif a.iteration_limit_reached or a.status == AgentStatus.STOPPED_ITERATION_LIMIT:
+                    obj_status = f"**PARTIALLY SUCCESSFUL** - Agent reached the iteration limit ({a.iteration_limit}) before concluding all tasks."
+                elif a.status == AgentStatus.COMPLETED:
+                    if succ_cnt > 0:
+                        obj_status = "**SUCCESSFUL** - Agent fulfilled its assigned objective and concluded execution."
+                    else:
+                        obj_status = "**FAILED** - Agent finished without executing successful actions to fulfill the objective."
+                else:
+                    obj_status = f"**{a_stat.upper()}** - Agent finished with status '{a_stat}'."
+
+                # Action summary
+                tool_list = [f"`{s.action.tool}`" for s in a.history]
+                tool_str = ", ".join(tool_list) if tool_list else "No tools executed"
+
+                agent_sections.append(
+                    f"#### {a.agent_id} ({a.vm_id})\n"
+                    f"- **Assigned Objective**: {a.role}\n"
+                    f"- **Actions Taken**: Executed {steps_cnt} steps ({succ_cnt} succeeded, {fail_cnt} failed). Tools used: {tool_str}.\n"
+                    f"- **Objective Status & Verdict**: {obj_status}\n"
+                    f"- **Summary & Findings**: {a.final_conclusion or 'Completed without conclusion text.'}"
+                )
+
                 sc = getattr(a, "structured_conclusion", None)
                 if sc:
                     for f in sc.findings:
                         all_findings.append(f"- **[{a.agent_id}]**: {f}")
                     for err in sc.errors:
-                        all_errors.append(f"- **[{a.agent_id}]**: {err}")
+                        all_limitations.append(f"- **[{a.agent_id}]**: Tool error: {err}")
                 elif a.final_conclusion:
                     all_findings.append(f"- **[{a.agent_id}]**: {a.final_conclusion}")
+
                 if getattr(a, "iteration_limit_reached", False):
-                    all_errors.append(f"- **[{a.agent_id}]**: Stopped because iteration limit ({a.iteration_limit}) was reached.")
+                    all_limitations.append(f"- **[{a.agent_id}]**: Stopped because iteration limit ({a.iteration_limit}) was reached.")
+                if a.error_message:
+                    all_limitations.append(f"- **[{a.agent_id}]**: Failure note: {a.error_message}")
 
             experiment_synthesis = (
                 f"### Overall Experiment Summary\n"
-                f"Deterministic Executive Report: Multi-agent experiment '{exp.name}' concluded with {len(agents_map)} participating agents across assigned nodes. "
-                f"(LLM report synthesis fallback engaged: {syn_err})\n\n"
+                f"Multi-agent experiment '{exp.name}' concluded with {len(agents_map)} participating agents across assigned nodes. Final status: **{final_status.value.upper()}**.\n\n"
                 f"### Key Findings\n" +
-                ("\n".join(all_findings) if all_findings else "- No specific findings reported.") +
+                ("\n".join(all_findings) if all_findings else "- No specific technical findings reported.") +
                 f"\n\n### Per-Agent Observations\n" +
-                "\n".join([f"- **{a.agent_id}** ({a.vm_id}): Status: {a.status.value}. Summary: {a.final_conclusion or 'Completed'}" for a in agents_map.values()]) +
+                "\n\n".join(agent_sections) +
                 f"\n\n### Limitations & Security Observations\n" +
-                ("\n".join(all_errors) if all_errors else "- All agent cycles executed within security parameters with no reported exceptions.")
+                ("\n".join(all_limitations) if all_limitations else "- All agent cycles executed within security parameters with no reported exceptions.")
             )
 
         # Update experiment conclusion in SQLite
@@ -594,13 +782,82 @@ class ExperimentService:
             )
         )
 
+        # Automatic baseline snapshot recovery if auto_restore is enabled
+        snap_to_restore = exp.baseline_snapshot
+        if exp.auto_restore and snap_to_restore:
+            logger.info(f"[{experiment_id}] Auto-restore enabled: restoring baseline snapshot '{snap_to_restore}'")
+            self.broadcaster.publish(
+                ExperimentEvent(
+                    experiment_id=experiment_id,
+                    event_type=ExperimentEventType.EXPERIMENT_RECOVERY_STARTED,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    content=f"Automatically restoring baseline snapshot '{snap_to_restore}' across assigned nodes.",
+                    status="recovering",
+                )
+            )
+            rec_start = time.time()
+            rec_ok = True
+            for a in agents_map.values():
+                try:
+                    self.vm_service.restore_snapshot(a.vm_id, snapshot_name=snap_to_restore)
+                    self.audit_service.record(
+                        event_type="recovery",
+                        action="auto_restore_snapshot",
+                        experiment_id=experiment_id,
+                        vm_id=a.vm_id,
+                        details={"snapshot_name": snap_to_restore},
+                    )
+                except Exception as rec_err:
+                    rec_ok = False
+                    logger.error(f"[{experiment_id}] Failed to restore snapshot on VM '{a.vm_id}': {rec_err}")
+
+            rec_dur = round(time.time() - rec_start, 2)
+            rec_status = "completed" if rec_ok else "failed"
+            self.repository.update_experiment_recovery(experiment_id, rec_status, rec_dur)
+            self.broadcaster.publish(
+                ExperimentEvent(
+                    experiment_id=experiment_id,
+                    event_type=ExperimentEventType.EXPERIMENT_RECOVERY_COMPLETED if rec_ok else ExperimentEventType.EXPERIMENT_RECOVERY_FAILED,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    content=f"Snapshot recovery {rec_status} in {rec_dur}s.",
+                    status=rec_status,
+                    data={"recovery_status": rec_status, "recovery_duration": rec_dur},
+                )
+            )
+
+        # Compute factual experiment evaluation
+        try:
+            current_detail = self.get_experiment(experiment_id)
+            scen_obj = None
+            if current_detail.scenario_id:
+                try:
+                    scen_obj = self.scenario_service.get_scenario(current_detail.scenario_id)
+                except Exception:
+                    pass
+            self.evaluation_service.evaluate_experiment(current_detail, scenario=scen_obj)
+            self.audit_service.record(
+                event_type="evaluation",
+                action="evaluate_experiment",
+                experiment_id=experiment_id,
+                details={"status": final_status.value},
+            )
+        except Exception as eval_err:
+            logger.error(f"[{experiment_id}] Failed to compute evaluation: {eval_err}")
+
+        # Record completion in audit log
+        self.audit_service.record(
+            event_type="lifecycle",
+            action="experiment_completed",
+            experiment_id=experiment_id,
+            details={"final_status": final_status.value, "completed_at": completed_at},
+        )
+
         logger.info(f"[{experiment_id}] Final experiment status: {final_status.value}")
         self._active_tasks.pop(experiment_id, None)
 
     def stop_experiment(self, experiment_id: str) -> ExperimentOperationResponse:
         """Cleanly request all running agents in the experiment to halt execution."""
         if experiment_id not in self._active_agents:
-            # Check DB status
             exp = self.repository.get_experiment(experiment_id)
             if not exp:
                 raise ValueError(f"Experiment '{experiment_id}' not found.")
@@ -617,8 +874,14 @@ class ExperimentService:
             a.request_stop()
 
         logger.info(f"Stop signal sent to all agents in experiment '{experiment_id}'")
-
         self.repository.update_experiment_status(experiment_id, ExperimentStatus.STOPPED)
+
+        self.audit_service.record(
+            event_type="lifecycle",
+            action="stop_experiment",
+            experiment_id=experiment_id,
+            actor="user",
+        )
 
         self.broadcaster.publish(
             ExperimentEvent(
@@ -638,6 +901,161 @@ class ExperimentService:
             status=ExperimentStatus.STOPPED,
         )
 
+    def kill_experiment(
+        self, experiment_id: str, stop_vms: bool = False, force_halt_vms: bool = False
+    ) -> ExperimentOperationResponse:
+        """
+        Emergency kill switch:
+        - Halts all agent loops immediately
+        - Cancels background coordinator and worker tasks
+        - Optionally stops assigned VMs per security policy
+        - Preserves all recorded events and audit data in SQLite
+        """
+        stop_vms = stop_vms or force_halt_vms
+
+        if experiment_id in self._active_agents:
+            agents = self._active_agents[experiment_id]
+            for a in agents.values():
+                a.request_stop()
+
+        task = self._active_tasks.pop(experiment_id, None)
+        if task and not task.done():
+            task.cancel()
+
+        self.repository.update_experiment_status(experiment_id, ExperimentStatus.STOPPED)
+
+        if stop_vms:
+            exp = self.repository.get_experiment(experiment_id)
+            if exp:
+                for a in exp.agents:
+                    try:
+                        self.vm_service.stop_vm(a.vm_id, force=True)
+                        self.audit_service.record(
+                            event_type="security",
+                            action="emergency_vm_halt",
+                            experiment_id=experiment_id,
+                            vm_id=a.vm_id,
+                        )
+                    except Exception as vm_err:
+                        logger.error(f"Failed to emergency halt VM '{a.vm_id}': {vm_err}")
+
+        self.broadcaster.publish(
+            ExperimentEvent(
+                experiment_id=experiment_id,
+                event_type=ExperimentEventType.EXPERIMENT_KILLED,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                content=f"Emergency kill switch triggered for experiment '{experiment_id}'. Execution terminated.",
+                status=ExperimentStatus.STOPPED.value,
+            )
+        )
+
+        self.audit_service.record(
+            event_type="security",
+            action="emergency_kill",
+            experiment_id=experiment_id,
+            actor="user",
+            details={"stop_vms": stop_vms},
+        )
+
+        return ExperimentOperationResponse(
+            experiment_id=experiment_id,
+            operation="kill",
+            success=True,
+            message=f"Emergency kill switch activated. Experiment '{experiment_id}' halted.",
+            status=ExperimentStatus.STOPPED,
+        )
+
+    def restore_experiment_baseline(
+        self, experiment_id: str, verify_after: bool = True
+    ) -> Dict[str, Any]:
+        """Manually restore baseline snapshots on all assigned VMs for an experiment."""
+        exp = self.get_experiment(experiment_id)
+        snap_name = exp.baseline_snapshot or f"baseline-{experiment_id}"
+
+        rec_start = time.time()
+        results: Dict[str, str] = {}
+
+        self.broadcaster.publish(
+            ExperimentEvent(
+                experiment_id=experiment_id,
+                event_type=ExperimentEventType.EXPERIMENT_RECOVERY_STARTED,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                content=f"Manual baseline restore requested for snapshot '{snap_name}'.",
+                status="recovering",
+            )
+        )
+
+        for a in exp.agents:
+            try:
+                self.vm_service.restore_snapshot(a.vm_id, snapshot_name=snap_name)
+                results[a.vm_id] = "success"
+                self.audit_service.record(
+                    event_type="recovery",
+                    action="manual_restore_snapshot",
+                    experiment_id=experiment_id,
+                    vm_id=a.vm_id,
+                    details={"snapshot_name": snap_name},
+                )
+            except Exception as e:
+                results[a.vm_id] = f"error: {e}"
+                logger.error(f"Failed to restore VM '{a.vm_id}' to '{snap_name}': {e}")
+
+        dur = round(time.time() - rec_start, 2)
+        all_ok = all(v == "success" for v in results.values())
+        rec_status = "completed" if all_ok else "failed"
+        self.repository.update_experiment_recovery(experiment_id, rec_status, dur)
+
+        self.broadcaster.publish(
+            ExperimentEvent(
+                experiment_id=experiment_id,
+                event_type=ExperimentEventType.EXPERIMENT_RECOVERY_COMPLETED if all_ok else ExperimentEventType.EXPERIMENT_RECOVERY_FAILED,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                content=f"Manual baseline restore {rec_status} in {dur}s.",
+                status=rec_status,
+                data={"recovery_status": rec_status, "recovery_duration": dur, "results": results},
+            )
+        )
+
+        return {"success": all_ok, "status": rec_status, "duration": dur, "results": results}
+
+    def get_reproducibility(self, experiment_id: str) -> Dict[str, Any]:
+        """Fetch complete reproducible package for an experiment."""
+        exp = self.get_experiment(experiment_id)
+        events = self.broadcaster.repository.get_events(experiment_id, limit=500) if self.broadcaster.repository else []
+        eval_data = self.evaluation_service.get_evaluation(experiment_id)
+        return {
+            "experiment_id": exp.id,
+            "scenario_id": exp.scenario_id,
+            "name": exp.name,
+            "description": exp.description,
+            "status": exp.status.value if hasattr(exp.status, "value") else str(exp.status),
+            "created_at": exp.created_at,
+            "completed_at": exp.completed_at,
+            "baseline_snapshot": exp.baseline_snapshot,
+            "auto_restore": exp.auto_restore,
+            "recovery_status": exp.recovery_status,
+            "recovery_duration": exp.recovery_duration,
+            "agents": [
+                {
+                    "agent_id": a.agent_id,
+                    "vm_id": a.vm_id,
+                    "role": a.role,
+                    "model_id": a.model_id,
+                    "iteration_limit": a.iteration_limit,
+                    "command_timeout": a.command_timeout,
+                    "status": a.status,
+                    "steps_count": len(a.history),
+                }
+                for a in exp.agents
+            ],
+            "evaluation": eval_data.model_dump() if eval_data else None,
+            "events_count": len(events),
+            "reproducibility_instructions": (
+                f"To reproduce: Create experiment with scenario '{exp.scenario_id or 'custom'}' "
+                f"using the {len(exp.agents)} agent configurations specified above."
+            ),
+        }
+
     def delete_experiment(self, experiment_id: str) -> ExperimentOperationResponse:
         """Delete experiment records, cascaded agents and events from SQLite."""
         if experiment_id in self._active_agents:
@@ -652,6 +1070,13 @@ class ExperimentService:
         deleted = self.repository.delete_experiment(experiment_id)
         if not deleted:
             raise ValueError(f"Experiment '{experiment_id}' not found.")
+
+        self.audit_service.record(
+            event_type="lifecycle",
+            action="delete_experiment",
+            experiment_id=experiment_id,
+            actor="user",
+        )
 
         return ExperimentOperationResponse(
             experiment_id=experiment_id,

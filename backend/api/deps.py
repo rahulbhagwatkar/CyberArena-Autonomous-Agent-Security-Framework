@@ -67,3 +67,40 @@ def set_experiment_service(service: Optional[ExperimentService]) -> None:
     global _experiment_service_instance
     _experiment_service_instance = service
 
+
+from backend.services.scenario_service import ScenarioService
+from backend.services.audit_service import AuditService, get_audit_service as _get_audit_service
+from backend.services.evaluation_service import EvaluationService
+
+_scenario_service_instance: Optional[ScenarioService] = None
+_evaluation_service_instance: Optional[EvaluationService] = None
+
+
+def get_scenario_service() -> ScenarioService:
+    global _scenario_service_instance
+    if _scenario_service_instance is None:
+        _scenario_service_instance = ScenarioService()
+    return _scenario_service_instance
+
+
+def set_scenario_service(service: Optional[ScenarioService]) -> None:
+    global _scenario_service_instance
+    _scenario_service_instance = service
+
+
+def get_audit_service() -> AuditService:
+    return _get_audit_service()
+
+
+def get_evaluation_service() -> EvaluationService:
+    global _evaluation_service_instance
+    if _evaluation_service_instance is None:
+        _evaluation_service_instance = EvaluationService()
+    return _evaluation_service_instance
+
+
+def set_evaluation_service(service: Optional[EvaluationService]) -> None:
+    global _evaluation_service_instance
+    _evaluation_service_instance = service
+
+

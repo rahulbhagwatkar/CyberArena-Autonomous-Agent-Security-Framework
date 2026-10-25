@@ -147,3 +147,14 @@ def delete_agent(agent_id: str, agent_service: AgentService = Depends(get_agent_
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to delete agent: {e}")
 
+
+@router.delete("/agents")
+def delete_all_agents(agent_service: AgentService = Depends(get_agent_service)):
+    """Purge all standalone agents from memory and SQLite database."""
+    try:
+        purged = agent_service.delete_all_agents()
+        return {"success": True, "purged_count": purged, "message": f"Purged {purged} standalone agents."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete all agents: {e}")
+
+

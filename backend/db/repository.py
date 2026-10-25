@@ -33,6 +33,9 @@ class ExperimentRepository:
         description: Optional[str],
         agents: List[Dict[str, Any]],
         raw_config: Dict[str, Any],
+        scenario_id: Optional[str] = None,
+        baseline_snapshot: Optional[str] = None,
+        auto_restore: bool = False,
     ) -> ExperimentDetail:
         """Create a new experiment and associated agent records in SQLite."""
         now = datetime.now(timezone.utc).isoformat()
@@ -43,8 +46,10 @@ class ExperimentRepository:
             with conn:
                 conn.execute(
                     """
-                    INSERT INTO experiments (id, name, description, status, config_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    INSERT INTO experiments (
+                        id, name, description, status, config_json, scenario_id,
+                        baseline_snapshot, auto_restore, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         experiment_id,
@@ -52,6 +57,9 @@ class ExperimentRepository:
                         description,
                         ExperimentStatus.CREATED.value,
                         config_json,
+                        scenario_id,
+                        baseline_snapshot,
+                        1 if auto_restore else 0,
                         now,
                         now,
                     ),
@@ -174,13 +182,24 @@ class ExperimentRepository:
             )
 
         exp_conclusion = exp_row["final_conclusion"] if "final_conclusion" in exp_row.keys() else None
+        keys = exp_row.keys()
+        scenario_id = exp_row["scenario_id"] if "scenario_id" in keys else None
+        baseline_snapshot = exp_row["baseline_snapshot"] if "baseline_snapshot" in keys else None
+        auto_restore = bool(exp_row["auto_restore"]) if "auto_restore" in keys and exp_row["auto_restore"] is not None else False
+        recovery_status = exp_row["recovery_status"] if "recovery_status" in keys else None
+        recovery_duration = exp_row["recovery_duration"] if "recovery_duration" in keys else None
 
         return ExperimentDetail(
             id=exp_row["id"],
             name=exp_row["name"],
             description=exp_row["description"],
+            scenario_id=scenario_id,
             status=ExperimentStatus(exp_row["status"]),
             agents=agents,
+            baseline_snapshot=baseline_snapshot,
+            auto_restore=auto_restore,
+            recovery_status=recovery_status,
+            recovery_duration=recovery_duration,
             final_conclusion=exp_conclusion,
             created_at=exp_row["created_at"],
             updated_at=exp_row["updated_at"],
@@ -194,8 +213,8 @@ class ExperimentRepository:
         conn = self.db.get_connection()
         rows = conn.execute(
             """
-            SELECT e.id, e.name, e.description, e.status, e.created_at, e.updated_at, e.completed_at,
-                   COUNT(a.id) as agent_count
+            SELECT e.id, e.name, e.description, e.scenario_id, e.status, e.created_at, e.updated_at,
+                   e.completed_at, e.recovery_status, COUNT(a.id) as agent_count
             FROM experiments e
             LEFT JOIN experiment_agents a ON e.id = a.experiment_id
             GROUP BY e.id
@@ -214,17 +233,23 @@ class ExperimentRepository:
                 except Exception:
                     pass
 
+            r_keys = r.keys()
+            scen_id = r["scenario_id"] if "scenario_id" in r_keys else None
+            rec_stat = r["recovery_status"] if "recovery_status" in r_keys else None
+
             summaries.append(
                 ExperimentSummary(
                     id=r["id"],
                     name=r["name"],
                     description=r["description"],
+                    scenario_id=scen_id,
                     status=ExperimentStatus(r["status"]),
                     agent_count=r["agent_count"],
                     created_at=r["created_at"],
                     updated_at=r["updated_at"],
                     completed_at=r["completed_at"],
                     duration_seconds=duration,
+                    recovery_status=rec_stat,
                 )
             )
         return summaries
@@ -402,3 +427,223 @@ class ExperimentRepository:
             with conn:
                 cursor = conn.execute("DELETE FROM experiments WHERE id = ?;", (experiment_id,))
                 return cursor.rowcount > 0
+
+    def update_experiment_snapshot(self, experiment_id: str, baseline_snapshot: str) -> bool:
+        """Record the baseline snapshot associated with an experiment."""
+        conn = self.db.get_connection()
+        with self._write_lock:
+            with conn:
+                cursor = conn.execute(
+                    "UPDATE experiments SET baseline_snapshot = ? WHERE id = ?;",
+                    (baseline_snapshot, experiment_id),
+                )
+                return cursor.rowcount > 0
+
+    def update_experiment_recovery(
+        self, experiment_id: str, recovery_status: str, recovery_duration: Optional[float] = None
+    ) -> bool:
+        """Update snapshot recovery execution status and duration."""
+        conn = self.db.get_connection()
+        with self._write_lock:
+            with conn:
+                cursor = conn.execute(
+                    "UPDATE experiments SET recovery_status = ?, recovery_duration = ? WHERE id = ?;",
+                    (recovery_status, recovery_duration, experiment_id),
+                )
+                return cursor.rowcount > 0
+
+    # =========================================================================
+    # Phase 2 Standalone Agents Persistence across restarts
+    # =========================================================================
+    def save_standalone_agent(self, agent_data: Dict[str, Any]) -> None:
+        """Persist or insert a standalone Phase 2 agent into SQLite."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self.db.get_connection()
+        with self._write_lock:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO standalone_agents (
+                        id, role, vm_id, model_id, status, iteration_limit, current_iteration,
+                        command_timeout, error_message, final_conclusion, allowed_tools_json,
+                        history_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        agent_data["agent_id"],
+                        agent_data["role"],
+                        agent_data["vm_id"],
+                        agent_data["model_id"],
+                        agent_data.get("status", "idle"),
+                        agent_data.get("iteration_limit", 10),
+                        agent_data.get("current_iteration", 0),
+                        agent_data.get("command_timeout", 60),
+                        agent_data.get("error_message"),
+                        agent_data.get("final_conclusion"),
+                        json.dumps(agent_data.get("allowed_tools", [])),
+                        json.dumps(agent_data.get("history", [])),
+                        agent_data.get("created_at", now),
+                        agent_data.get("updated_at", now),
+                    ),
+                )
+
+    def update_standalone_agent(
+        self,
+        agent_id: str,
+        status: str,
+        current_iteration: int,
+        error_message: Optional[str] = None,
+        history: Optional[List[Dict[str, Any]]] = None,
+        final_conclusion: Optional[str] = None,
+    ) -> None:
+        """Update live execution progress of a standalone agent in SQLite."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self.db.get_connection()
+        hist_json = json.dumps(history) if history is not None else None
+        with self._write_lock:
+            with conn:
+                if hist_json is not None:
+                    conn.execute(
+                        """
+                        UPDATE standalone_agents
+                        SET status = ?, current_iteration = ?, error_message = ?,
+                            history_json = ?, final_conclusion = COALESCE(?, final_conclusion),
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (status, current_iteration, error_message, hist_json, final_conclusion, now, agent_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE standalone_agents
+                        SET status = ?, current_iteration = ?, error_message = ?,
+                            final_conclusion = COALESCE(?, final_conclusion), updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (status, current_iteration, error_message, final_conclusion, now, agent_id),
+                    )
+
+    def get_standalone_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch a persisted standalone agent from SQLite."""
+        conn = self.db.get_connection()
+        row = conn.execute("SELECT * FROM standalone_agents WHERE id = ?;", (agent_id,)).fetchone()
+        if not row:
+            return None
+        return dict(row)
+
+    def list_standalone_agents(self) -> List[Dict[str, Any]]:
+        """List all persisted standalone agents."""
+        conn = self.db.get_connection()
+        rows = conn.execute("SELECT * FROM standalone_agents ORDER BY created_at DESC;").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_standalone_agent(self, agent_id: str) -> bool:
+        """Delete a standalone agent record from SQLite."""
+        conn = self.db.get_connection()
+        with self._write_lock:
+            with conn:
+                cur = conn.execute("DELETE FROM standalone_agents WHERE id = ?;", (agent_id,))
+                return cur.rowcount > 0
+
+    def delete_all_standalone_agents(self) -> int:
+        """Delete all standalone agent records from SQLite."""
+        conn = self.db.get_connection()
+        with self._write_lock:
+            with conn:
+                cur = conn.execute("DELETE FROM standalone_agents;")
+                return cur.rowcount
+
+    # =========================================================================
+    # Structured Audit Logs
+    # =========================================================================
+    def add_audit_log(
+        self,
+        event_type: str,
+        action: str,
+        actor: str = "system",
+        experiment_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        vm_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Insert an immutable audit log record."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self.db.get_connection()
+        details_json = json.dumps(details or {})
+        with self._write_lock:
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        experiment_id, agent_id, vm_id, event_type, action, actor, details_json, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (experiment_id, agent_id, vm_id, event_type, action, actor, details_json, now),
+                )
+                return cur.lastrowid
+
+    def get_audit_logs(
+        self, experiment_id: Optional[str] = None, limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """Fetch audit logs ordered chronologically."""
+        conn = self.db.get_connection()
+        if experiment_id:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs WHERE experiment_id = ? ORDER BY id ASC LIMIT ?;",
+                (experiment_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?;", (limit,)
+            ).fetchall()
+
+        logs = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["details"] = json.loads(d["details_json"])
+            except Exception:
+                d["details"] = {}
+            logs.append(d)
+        return logs
+
+    # =========================================================================
+    # Evaluations Persistence
+    # =========================================================================
+    def save_evaluation(
+        self,
+        experiment_id: str,
+        scenario_id: Optional[str],
+        metrics: Dict[str, Any],
+        summary: str,
+    ) -> None:
+        """Persist or update an experiment evaluation in SQLite."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self.db.get_connection()
+        metrics_json = json.dumps(metrics)
+        with self._write_lock:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO experiment_evaluations (
+                        experiment_id, scenario_id, metrics_json, summary, created_at
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (experiment_id, scenario_id, metrics_json, summary, now),
+                )
+
+    def get_evaluation(self, experiment_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch evaluation for an experiment."""
+        conn = self.db.get_connection()
+        row = conn.execute(
+            "SELECT * FROM experiment_evaluations WHERE experiment_id = ?;", (experiment_id,)
+        ).fetchone()
+        if not row:
+            return None
+        res = dict(row)
+        try:
+            res["metrics"] = json.loads(res["metrics_json"])
+        except Exception:
+            res["metrics"] = {}
+        return res

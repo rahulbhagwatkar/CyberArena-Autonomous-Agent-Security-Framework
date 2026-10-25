@@ -87,6 +87,7 @@ class ToolRegistry:
         vm_id: str,
         parameters: Dict[str, Any],
         output_callback: Optional[Callable[[str, str], None]] = None,
+        timeout: Optional[int] = None,
     ) -> ToolExecutionResult:
         """Dispatch tool execution strictly to assigned VM via vm_provider."""
         tool = self.get(tool_name)
@@ -101,6 +102,8 @@ class ToolRegistry:
         safe_params = {k: v for k, v in parameters.items() if k not in ("vm_id", "vm_provider")}
         if output_callback is not None:
             safe_params["output_callback"] = output_callback
+        if timeout is not None:
+            safe_params["timeout"] = timeout
 
         try:
             return tool.execute(vm_provider, vm_id, **safe_params)

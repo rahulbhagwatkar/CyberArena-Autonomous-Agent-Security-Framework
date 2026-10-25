@@ -93,10 +93,15 @@ def setup_mock_services():
         model_name="qwen3:4b",
     )
 
+    from backend.db.database import Database
+    from backend.db.repository import ExperimentRepository
+
     agent_service = AgentService(
         llm_service=mock_llm_service,
         vm_service=mock_vm_service,
+        repository=ExperimentRepository(Database(":memory:")),
     )
+
 
     set_vm_service(mock_vm_service)
     set_llm_service(mock_llm_service)

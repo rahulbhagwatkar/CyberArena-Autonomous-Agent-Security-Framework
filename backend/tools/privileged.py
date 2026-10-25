@@ -30,13 +30,13 @@ class InstallPackageTool(BaseTool):
         self.policy_manager = policy_manager or default_policy_manager
 
     def execute(self, vm_provider: VMProvider, vm_id: str, **kwargs) -> ToolExecutionResult:
-        package_name = kwargs.get("package_name")
+        package_name = kwargs.get("package_name") or kwargs.get("package") or kwargs.get("name") or kwargs.get("pkg")
         valid, err = self.policy_manager.validate_package(package_name)
         if not valid:
             return ToolExecutionResult(
                 success=False,
                 output="",
-                error=f"Policy violation: {err}",
+                error=f"Policy violation: {err}. Parameter should be 'package_name' with a valid package string.",
                 metadata={"vm_id": vm_id, "package_name": package_name, "error_type": "policy_rejection"},
             )
 
@@ -44,21 +44,31 @@ class InstallPackageTool(BaseTool):
         safe_pkg = shlex.quote(pkg)
         cmd = f"sudo /usr/local/sbin/cyberarena-install-package {safe_pkg}"
         output_callback = kwargs.get("output_callback")
+        exec_timeout = kwargs.get("timeout", 45)
 
         start_time = time.time()
         try:
             if output_callback is not None:
                 try:
-                    res = vm_provider.execute_command(vm_id, cmd, output_callback=output_callback)
+                    res = vm_provider.execute_command(vm_id, cmd, timeout=exec_timeout, output_callback=output_callback)
                 except TypeError:
-                    res = vm_provider.execute_command(vm_id, cmd)
+                    res = vm_provider.execute_command(vm_id, cmd, timeout=exec_timeout)
             else:
-                res = vm_provider.execute_command(vm_id, cmd)
+                res = vm_provider.execute_command(vm_id, cmd, timeout=exec_timeout)
 
             duration = round(time.time() - start_time, 3)
             success = (res.exit_code == 0)
             output = res.stdout if success else (res.stderr or res.stdout)
             err_msg = res.stderr if not success and res.stderr else None
+
+            if not success:
+                err_lower = (res.stderr or res.stdout or "").lower()
+                if "failed to fetch" in err_lower or "temporary failure" in err_lower or res.exit_code == 100 or "timeout" in err_lower:
+                    err_msg = (
+                        f"Package installation unavailable: Host-Only sandbox environment has no external internet mirror to download '{pkg}'. "
+                        f"Achieve the objective using pre-installed tools: 'ss' (for ports/sockets), 'ip' (for interfaces/neighbors), "
+                        f"'python3' (for socket probing), 'curl', and 'ping'."
+                    )
 
             return ToolExecutionResult(
                 success=success,

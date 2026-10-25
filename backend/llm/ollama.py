@@ -185,7 +185,7 @@ class OllamaProvider(LLMProvider):
         options: Dict[str, Any] = {
             "temperature": temperature,
             "repeat_penalty": 1.1,
-            "num_thread": 8,
+            "num_thread": 4,
         }
         if num_ctx:
             options["num_ctx"] = num_ctx
@@ -210,7 +210,7 @@ class OllamaProvider(LLMProvider):
             payload["format"] = "json"
 
         start_time = time.time()
-        client_timeout = httpx.Timeout(timeout=eff_timeout, connect=15.0, read=120.0, write=30.0)
+        client_timeout = httpx.Timeout(timeout=eff_timeout, connect=30.0, read=eff_timeout, write=30.0)
         try:
             with httpx.Client(timeout=client_timeout) as client:
                 with client.stream("POST", url, json=payload) as response:

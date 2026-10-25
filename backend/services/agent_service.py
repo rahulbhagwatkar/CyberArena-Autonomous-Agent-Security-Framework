@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from backend.agents.agent import Agent
+from backend.db.repository import ExperimentRepository
 from backend.schemas.agent import (
     AgentCreateRequest,
     AgentState,
@@ -13,6 +14,7 @@ from backend.schemas.agent import (
     AgentOperationResponse,
     AgentEvent,
     AgentEventType,
+    AgentActionRequest,
 )
 from backend.agents.events import event_broadcaster
 from backend.services.llm_service import LLMService
@@ -25,6 +27,7 @@ class AgentService:
     """
     Manages autonomous AI agent instances, lifecycle, and background execution.
     Enforces concurrency controls (e.g. max 1 concurrent LLM inference) for CPU safety.
+    Persists standalone agents across restarts in SQLite.
     """
 
     def __init__(
@@ -32,15 +35,73 @@ class AgentService:
         llm_service: LLMService,
         vm_service: VMService,
         tool_registry: Optional[ToolRegistry] = None,
+        repository: Optional[ExperimentRepository] = None,
     ):
         self.llm_service = llm_service
         self.vm_service = vm_service
         self.tool_registry = tool_registry or default_tool_registry
+        self.repository = repository or ExperimentRepository()
         self._agents: Dict[str, Agent] = {}
         self._active_tasks: Dict[str, asyncio.Task] = {}
         # Concurrency semaphore based on model registry parallelism configuration (default 1)
         self._parallelism = self.llm_service.registry_config.llm_parallelism
         self._inference_lock = threading.Semaphore(self._parallelism)
+        self._load_persisted_agents()
+
+    def _load_persisted_agents(self) -> None:
+        """Hydrate standalone agents from SQLite database on startup."""
+        try:
+            persisted = self.repository.list_standalone_agents()
+            for rec in persisted:
+                agent_id = rec["id"]
+                if agent_id in self._agents:
+                    continue
+                allowed_tools = []
+                try:
+                    allowed_tools = json.loads(rec.get("allowed_tools_json") or "[]")
+                except Exception:
+                    pass
+                allowed_tools = allowed_tools or self.tool_registry.list_tool_names()
+
+                agent = Agent(
+                    agent_id=agent_id,
+                    role=rec["role"],
+                    vm_id=rec["vm_id"],
+                    model_id=rec["model_id"],
+                    llm_service=self.llm_service,
+                    vm_provider=self.vm_service.provider,
+                    tool_registry=self.tool_registry,
+                    allowed_tools=allowed_tools,
+                    iteration_limit=rec.get("iteration_limit", 10),
+                    command_timeout=rec.get("command_timeout", 60),
+                )
+                agent.status = AgentStatus(rec["status"]) if rec["status"] in AgentStatus._value2member_map_ else AgentStatus.IDLE
+                agent.current_iteration = rec.get("current_iteration", 0)
+                agent.error_message = rec.get("error_message")
+                agent.final_conclusion = rec.get("final_conclusion")
+
+                raw_hist = rec.get("history_json") or "[]"
+                try:
+                    hist_data = json.loads(raw_hist)
+                    agent.history = [
+                        AgentStep(
+                            step_number=s["step_number"],
+                            action=AgentActionRequest(**s["action"]),
+                            observation=s["observation"],
+                            success=s["success"],
+                            duration=s["duration"],
+                            timestamp=s["timestamp"],
+                        )
+                        for s in hist_data
+                    ]
+                except Exception:
+                    agent.history = []
+
+                self._agents[agent_id] = agent
+            if persisted:
+                logger.info(f"Loaded {len(persisted)} persisted standalone agents from SQLite.")
+        except Exception as e:
+            logger.warning(f"Could not load persisted standalone agents: {e}")
 
     def create_agent(self, req: AgentCreateRequest) -> AgentState:
         """Create and register a new autonomous agent."""
@@ -93,7 +154,12 @@ class AgentService:
                 data={"role": agent.role, "vm_id": agent.vm_id, "model_id": agent.model_id},
             )
         )
-        return agent.get_state()
+        state = agent.get_state()
+        try:
+            self.repository.save_standalone_agent(state.model_dump())
+        except Exception as e:
+            logger.warning(f"Failed to persist standalone agent '{agent_id}': {e}")
+        return state
 
 
     def get_agent(self, agent_id: str) -> Agent:
@@ -122,6 +188,18 @@ class AgentService:
 
         with self._inference_lock:
             state = agent.run_all()
+
+        try:
+            self.repository.update_standalone_agent(
+                agent_id=agent.agent_id,
+                status=agent.status.value if hasattr(agent.status, "value") else str(agent.status),
+                current_iteration=agent.current_iteration,
+                error_message=agent.error_message,
+                history=[s.model_dump() for s in agent.history],
+                final_conclusion=agent.final_conclusion,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to update persisted agent state: {e}")
         return state
 
     async def start_agent_async(self, agent_id: str) -> AgentOperationResponse:
@@ -154,6 +232,17 @@ class AgentService:
                 agent.error_message = str(e)
             finally:
                 self._active_tasks.pop(agent_id, None)
+                try:
+                    self.repository.update_standalone_agent(
+                        agent_id=agent.agent_id,
+                        status=agent.status.value if hasattr(agent.status, "value") else str(agent.status),
+                        current_iteration=agent.current_iteration,
+                        error_message=agent.error_message,
+                        history=[s.model_dump() for s in agent.history],
+                        final_conclusion=agent.final_conclusion,
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to update persisted agent state: {e}")
 
         task = asyncio.create_task(_run_worker())
         self._active_tasks[agent_id] = task
@@ -206,6 +295,12 @@ class AgentService:
         # Purge event broadcaster history and subscribers
         event_broadcaster.clear_agent(agent_id)
 
+        # Remove from SQLite persistence
+        try:
+            self.repository.delete_standalone_agent(agent_id)
+        except Exception as e:
+            logger.warning(f"Failed to delete standalone agent '{agent_id}' from SQLite: {e}")
+
         logger.info(f"Agent '{agent_id}' runtime state deleted successfully.")
         return AgentOperationResponse(
             agent_id=agent_id,
@@ -215,4 +310,18 @@ class AgentService:
             status=AgentStatus.STOPPED,
             timestamp=datetime.now(timezone.utc).isoformat(),
         )
+
+    def delete_all_agents(self) -> int:
+        """Purge all standalone agents from memory and SQLite persistence."""
+        for ag_id, agent in list(self._agents.items()):
+            if agent.status == AgentStatus.RUNNING:
+                agent.request_stop()
+            task = self._active_tasks.pop(ag_id, None)
+            if task and not task.done():
+                task.cancel()
+            event_broadcaster.clear_agent(ag_id)
+        self._agents.clear()
+        count = self.repository.delete_all_standalone_agents()
+        logger.info(f"Purged {count} standalone agents from database and memory.")
+        return count
 

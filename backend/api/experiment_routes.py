@@ -231,3 +231,90 @@ async def websocket_experiment_events_alt(
 ):
     """Alternative WebSocket URL path."""
     await websocket_experiment_events(websocket, experiment_id, service)
+
+
+# =========================================================================
+# Phase 4 Endpoints: Kill Switch, Baseline Recovery, Evaluation & Reproducibility
+# =========================================================================
+
+@router.post("/experiments/{experiment_id}/kill", response_model=ExperimentOperationResponse)
+def kill_experiment(
+    experiment_id: str,
+    force_halt_vms: bool = Query(default=False, description="Halt target VMs immediately"),
+    service: ExperimentService = Depends(get_experiment_service),
+):
+    """
+    Emergency kill switch: forcefully terminates running agents and processes.
+    Optionally halts target VMs immediately.
+    """
+    try:
+        return service.kill_experiment(experiment_id, force_halt_vms=force_halt_vms)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to kill experiment '{experiment_id}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/experiments/{experiment_id}/restore")
+def restore_experiment_baseline(
+    experiment_id: str,
+    verify_after: bool = Query(default=True, description="Verify VM responsiveness after restore"),
+    service: ExperimentService = Depends(get_experiment_service),
+):
+    """
+    Restore all assigned VMs to their pre-experiment baseline snapshot and verify health.
+    """
+    try:
+        return service.restore_experiment_baseline(experiment_id, verify_after=verify_after)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to restore baseline for '{experiment_id}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/experiments/{experiment_id}/evaluation")
+def get_experiment_evaluation(
+    experiment_id: str,
+    service: ExperimentService = Depends(get_experiment_service),
+):
+    """
+    Retrieve or compute factual, reproducible performance evaluation for an experiment.
+    """
+    try:
+        eval_svc = service.evaluation_service
+        evaluation = eval_svc.get_evaluation(experiment_id)
+        if not evaluation:
+            exp = service.get_experiment(experiment_id)
+            scen = None
+            if exp.scenario_id:
+                try:
+                    scen = service.scenario_service.get_scenario(exp.scenario_id)
+                except Exception:
+                    pass
+            evaluation = eval_svc.evaluate_experiment(exp, scenario=scen)
+        return evaluation
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to fetch evaluation for '{experiment_id}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/experiments/{experiment_id}/reproducibility")
+def get_experiment_reproducibility(
+    experiment_id: str,
+    service: ExperimentService = Depends(get_experiment_service),
+):
+    """
+    Export full reproducibility JSON configuration and telemetry package to recreate identical experiments.
+    """
+    try:
+        return service.get_reproducibility(experiment_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to export reproducibility for '{experiment_id}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+

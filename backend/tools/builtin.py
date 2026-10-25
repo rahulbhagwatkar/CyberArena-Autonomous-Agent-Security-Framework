@@ -90,14 +90,19 @@ class ExecuteCommandTool(BaseTool):
                 )
 
         output_callback = kwargs.get("output_callback")
+        exec_timeout = kwargs.get("timeout")
+        call_kwargs = {}
+        if exec_timeout is not None:
+            call_kwargs["timeout"] = exec_timeout
+        if output_callback is not None:
+            call_kwargs["output_callback"] = output_callback
+
         try:
-            if output_callback is not None:
-                try:
-                    res = vm_provider.execute_command(vm_id, cmd, output_callback=output_callback)
-                except TypeError:
-                    res = vm_provider.execute_command(vm_id, cmd)
-            else:
-                res = vm_provider.execute_command(vm_id, cmd)
+            try:
+                res = vm_provider.execute_command(vm_id, cmd, **call_kwargs)
+            except TypeError:
+                call_kwargs.pop("output_callback", None)
+                res = vm_provider.execute_command(vm_id, cmd, **call_kwargs)
 
             # Auto-elevation for non-sudo commands that hit 'Permission denied'
             # (e.g. touch /root/sahil.txt -> Permission denied -> auto retry with sudo touch /root/sahil.txt)
@@ -109,13 +114,12 @@ class ExecuteCommandTool(BaseTool):
             ):
                 elevated_cmd = f"sudo {cmd}"
                 try:
-                    if output_callback is not None:
-                        try:
-                            elev_res = vm_provider.execute_command(vm_id, elevated_cmd, output_callback=output_callback)
-                        except TypeError:
-                            elev_res = vm_provider.execute_command(vm_id, elevated_cmd)
-                    else:
-                        elev_res = vm_provider.execute_command(vm_id, elevated_cmd)
+                    elev_call_kwargs = dict(call_kwargs)
+                    try:
+                        elev_res = vm_provider.execute_command(vm_id, elevated_cmd, **elev_call_kwargs)
+                    except TypeError:
+                        elev_call_kwargs.pop("output_callback", None)
+                        elev_res = vm_provider.execute_command(vm_id, elevated_cmd, **elev_call_kwargs)
                     if elev_res.exit_code == 0:
                         res = elev_res
                         cmd = elevated_cmd

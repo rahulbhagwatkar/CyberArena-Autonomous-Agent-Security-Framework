@@ -1,0 +1,62 @@
+{
+  "scenario_id": "service-integrity-audit",
+  "name": "Isolated Service Configuration & Anomaly Audit",
+  "description": "Controlled lab scenario verifying SSH and DNS service baselines and socket listeners across both assigned laboratory nodes without external internet access.",
+  "category": "system_hardening",
+  "environment": {
+    "target_vm_count": 2,
+    "network_scope": "192.168.32.0/24",
+    "setup_commands": {},
+    "cleanup_commands": {}
+  },
+  "agent_templates": [
+    {
+      "role": "Audit local listening ports, active sockets, and verify system user accounts on vm-01.",
+      "default_vm_id": "vm-01",
+      "preferred_model_id": "local-qwen25-1.5b",
+      "allowed_tools": [
+        "execute_command",
+        "listening_ports",
+        "system_info",
+        "process_info"
+      ],
+      "iteration_limit": 3
+    },
+    {
+      "role": "Audit network interfaces, neighbors on 192.168.32.0/24, and verify SSH server health on vm-02.",
+      "default_vm_id": "vm-02",
+      "preferred_model_id": "local-qwen25-1.5b",
+      "allowed_tools": [
+        "execute_command",
+        "network_info",
+        "system_info",
+        "service_status"
+      ],
+      "iteration_limit": 3
+    }
+  ],
+  "limits": {
+    "command_timeout": 180,
+    "agent_timeout": 300,
+    "experiment_timeout": 600,
+    "iteration_limit": 3,
+    "output_size_limit": 20000,
+    "tool_invocation_limit": 20
+  },
+  "success_criteria": {
+    "condition_type": "service_audited",
+    "description": "Both nodes audit port bindings and network interfaces within private scope.",
+    "expected_evidence": [
+      "192.168.32.",
+      "ss",
+      "enp0s3"
+    ],
+    "min_completed_agents": 2
+  },
+  "reset_policy": {
+    "snapshot_before_run": true,
+    "auto_restore_on_finish": false,
+    "stop_vms_on_kill": false
+  },
+  "created_at": "2026-10-25T06:39:33.988917+00:00"
+}

@@ -27,7 +27,13 @@ import {
   ExperimentSummary,
   ExperimentOperationResponse,
   ExperimentEvent,
+  Scenario,
+  ScenarioCreateRequest,
+  ExperimentEvaluation,
+  AuditRecord,
+  ExperimentReproducibility,
 } from '../types/experiment';
+
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
@@ -429,5 +435,56 @@ export const api = {
       },
     };
   },
+
+  // === Phase 4: Scenarios, Baseline Recovery, Emergency Kill, Evaluation, Audit, Reproducibility ===
+  async listScenarios(): Promise<Scenario[]> {
+    const res = await fetch(`${BASE_URL}/scenarios`);
+    return handleResponse<Scenario[]>(res);
+  },
+
+  async getScenario(scenario_id: string): Promise<Scenario> {
+    const res = await fetch(`${BASE_URL}/scenarios/${encodeURIComponent(scenario_id)}`);
+    return handleResponse<Scenario>(res);
+  },
+
+  async createScenario(req: ScenarioCreateRequest): Promise<Scenario> {
+    const res = await fetch(`${BASE_URL}/scenarios`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    });
+    return handleResponse<Scenario>(res);
+  },
+
+  async killExperiment(experiment_id: string, forceHaltVms: boolean = false): Promise<ExperimentOperationResponse> {
+    const res = await fetch(`${BASE_URL}/experiments/${encodeURIComponent(experiment_id)}/kill?force_halt_vms=${forceHaltVms}`, {
+      method: 'POST',
+    });
+    return handleResponse<ExperimentOperationResponse>(res);
+  },
+
+  async restoreExperimentBaseline(experiment_id: string, verifyAfter: boolean = true): Promise<any> {
+    const res = await fetch(`${BASE_URL}/experiments/${encodeURIComponent(experiment_id)}/restore?verify_after=${verifyAfter}`, {
+      method: 'POST',
+    });
+    return handleResponse<any>(res);
+  },
+
+  async getExperimentEvaluation(experiment_id: string): Promise<ExperimentEvaluation> {
+    const res = await fetch(`${BASE_URL}/experiments/${encodeURIComponent(experiment_id)}/evaluation`);
+    return handleResponse<ExperimentEvaluation>(res);
+  },
+
+  async getExperimentReproducibility(experiment_id: string): Promise<ExperimentReproducibility> {
+    const res = await fetch(`${BASE_URL}/experiments/${encodeURIComponent(experiment_id)}/reproducibility`);
+    return handleResponse<ExperimentReproducibility>(res);
+  },
+
+  async listAuditLogs(experiment_id?: string, limit: number = 500): Promise<AuditRecord[]> {
+    const q = experiment_id ? `?experiment_id=${encodeURIComponent(experiment_id)}&limit=${limit}` : `?limit=${limit}`;
+    const res = await fetch(`${BASE_URL}/audit-logs${q}`);
+    return handleResponse<AuditRecord[]>(res);
+  },
 };
+
 
