@@ -1,4 +1,4 @@
-# CYBERARENA: Autonomous AI Agent Cybersecurity Platform
+# CYBERARENA: Autonomous Agent Security Framework 
 
 **CyberArena** is an autonomous AI agent experimentation platform designed for isolated cybersecurity research and security evaluation. It provides an interactive web dashboard for orchestrating, observing, and evaluating autonomous AI agents operating inside dedicated, isolated Linux virtual machines powered entirely by local Large Language Models (via Ollama).
 
